@@ -1,73 +1,67 @@
-# TriageMail
+# TriageMail `v2.6.0`
 
-Un client email desktop completo, sicuro e moderno, scritto in Python (**FastAPI + IMAP/SMTP + SQLite**) con interfaccia grafica ridimensionabile a 3 colonne. Supporta **Gmail** (App Password) e account personali **Outlook / Live / Hotmail** (OAuth 2.0 XOAUTH2).
+![Versione](https://img.shields.io/badge/versione-v2.6.0-4f8cff)
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB)
+![Piattaforma](https://img.shields.io/badge/Windows-10%20%2F%2011%20Desktop-0078D6)
+![Sicurezza](https://img.shields.io/badge/Segreti-Windows%20DPAPI-10b981)
+
+Un client email desktop completo, sicuro e moderno, scritto in Python (**FastAPI + IMAP/SMTP + SQLite**) con finestra nativa Windows (**WebView2 / WinForms**) e interfaccia grafica ridimensionabile a 3 colonne. Supporta **Gmail** (App Password) e account personali **Outlook / Live / Hotmail / MSN** (OAuth 2.0 XOAUTH2).
+
+---
 
 ## Funzionalità Principali
-- **Finestra Desktop Nativa Windows (`TriageMail.exe` / WebView2) & System Tray**: si apre come vera applicazione desktop standalone con icona nella barra di sistema; può essere **chiusa in background nella System Tray** (configurabile) continuando a monitorare tutti gli account e inviando **notifiche desktop di Windows** all'arrivo di nuove email.
-- **Pannello Impostazioni Generali completo (scorciatoia `,`)**: configurazione centralizzata di *Tema (Scuro / Chiaro / Sistema)*, *Densità lista*, *Dimensione testo lettura*, *Email per pagina*, *Avvio automatico con Windows*, *Comportamento apertura/eliminazione*, *Privacy immagini remote*, *Frequenza e anteprima notifiche*, *Client ID Microsoft (Standard integrato o Personalizzato)* e *Manutenzione cache SQLite*.
-- **Colori personalizzati per ogni account**: imposta un colore distintivo per ciascun account (tramite palette rapida o selettore libero) visibile su avatar, barra laterale, selettore account, intestazione composizione e notifiche.
-- **Drag & Drop tra cartelle**: trascina singole email, intere conversazioni o selezioni multiple direttamente su *Cestino*, *Spam*, *Tutti i messaggi (Archivia)*, *Speciali*, *Posta in arrivo* o *etichette personalizzate*.
-- **Pagina Raggruppa per Mittente e Oggetto**: vista dedicata che analizza tutte le email di una cartella raggruppandole per *indirizzo mittente* e, a parità di mittente, per *subject*, mostrando il conteggio esatto per ogni gruppo e permettendo l'**eliminazione massiva in blocco** della selezione.
-- **Multi-account sicuro**: gestione di più account con cifratura locale automatica delle App Password tramite **Windows DPAPI** (`CryptProtectData`), colori account e **firma personalizzata** per ciascun profilo.
-- **Lettura sicura & Privacy**: sanitizzazione HTML lato server contro XSS, supporto immagini inline (`cid:`) e blocco preventivo dei **tracking pixel / immagini esterne** con pulsante *"Mostra immagini esterne"*.
-- **Conversazioni complete (Thread)**: raggruppamento conversazioni nella lista + navigazione rapida tra tutti i messaggi del thread nel pannello di lettura.
-- **Editor Rich Text (HTML) & Bozze**: composizione formattata (grassetto, corsivo, liste, link), citazione HTML fedele in *Rispondi / Rispondi a tutti / Inoltra*, salvataggio e modifica delle **Bozze** sincronizzate via IMAP.
-- **Azioni Multiple (Bulk Actions)**: selezione multipla per *Archivia*, *Segna letta/non letta*, *Segnala Spam*, *Sposta in cartella/etichetta* ed *Elimina*.
-- **Allegati avanzati**: *Anteprima integrata* (PDF, immagini, testo), *Drag & Drop* in composizione con indicatore limite 25 MB, download singolo dal browser e salvataggio rapido su PC (`Salva su PC` / `Salva tutti su PC`).
-- **Rubrica automatica & Scorciatoie da tastiera**: autocompletamento contatti nei campi `A / Cc / Ccn`, cache locale SQLite per apertura istantanea delle email già lette, badge contatori non lette in tempo reale (`● Live`), notifiche desktop e scorciatoie da tastiera (premi `?` nell'app).
+
+- **Installazione Guidata al Primo Avvio**: all'apertura su un nuovo PC verifica e installa automaticamente **Python 3**, **Microsoft Edge WebView2 Runtime**, l'ambiente isolato **`.venv`**, i pacchetti di `requirements.txt` e l'eseguibile nativo `TriageMail.exe` con barra di avanzamento e log in tempo reale.
+- **Finestra Desktop Nativa (`TriageMail.exe`) & Esecuzione in Background (System Tray)**: si apre come applicazione desktop standalone con icona nella barra di sistema; cliccando `X` può restare attiva in background nella **System Tray** continuando a monitorare tutti gli account configurati e inviando **notifiche desktop di Windows** all'arrivo di nuove email.
+- **Pannello Impostazioni Generali completo (scorciatoia `,`)**: configurazione centralizzata a 5 schede per:
+  - *Generale e Aspetto*: tema (*Scuro*, *Chiaro*, *Automatico di sistema*), densità lista (*Confortevole*, *Standard*, *Compatta*), dimensione testo lettura, email per pagina, avvio automatico con Windows e avvio ridotto in System Tray.
+  - *Lettura e Privacy*: vista conversazioni (*Thread*), marcatura automatica come letta (*Subito*, *Dopo 2 secondi*, *Manuale*), azione dopo eliminazione/archiviazione, conferma spostamento nel Cestino, blocco immagini remote e cartella predefinita allegati.
+  - *Notifiche e Background*: chiusura in System Tray, notifiche desktop, controllo in background di tutti gli account salvati, anteprima mittente/oggetto, suono discreto, frequenza di controllo (10s – 5 min) e test notifica immediato.
+  - *Account, Colori e Firme*: personalizzazione per ciascun profilo di **colore distintivo** (12 colori rapidi + selettore libero), nome visualizzato, cartella allegati dedicata e firma automatica.
+  - *Microsoft OAuth2 e Dati*: selezione modalità Client ID Microsoft (standard locale protetto o personalizzato) e gestione/pulizia della cache locale SQLite.
+- **Sicurezza locale avanzata**: cifratura trasparente su disco di **App Password**, **Refresh Token OAuth2** e **Client ID Microsoft** tramite **Windows DPAPI** (`CryptProtectData`, legati esclusivamente all'utente Windows corrente e oscurati/non copiabili nella UI), protezione **CSRF + Origin / Sec-Fetch-Site** e sanitizzazione HTML lato server contro XSS e tracking pixel.
+- **Pagina Raggruppa per Mittente e Oggetto**: vista dedicata che analizza le email di una cartella raggruppandole per *indirizzo mittente* e per *oggetto*, mostrando conteggio e peso totale per ogni gruppo con **eliminazione massiva in blocco**.
+- **Drag & Drop tra cartelle & Azioni Bulk**: trascina singole email, conversazioni o selezioni multiple direttamente su *Cestino*, *Spam*, *Archivio / Tutti i messaggi*, *Speciali*, *Posta in arrivo* o *etichette personalizzate*.
+- **Editor Rich Text (HTML), Bozze & Allegati**: composizione formattata, citazione fedele in *Rispondi / Rispondi a tutti / Inoltra*, sincronizzazione **Bozze** via IMAP, **anteprima integrata** (PDF, immagini, testo), drag & drop allegati con indicatore 25 MB, salvataggio rapido su PC e rubrica contatti automatica.
 
 ---
 
-## Configurazione Account
+## Installazione e Avvio
 
-### Gmail (Password per le app — 1 minuto)
-Per gli account Gmail è richiesta una **Password per le app** di 16 caratteri per l'accesso IMAP/SMTP:
+### 1. Primo avvio guidato automatico (Consigliato)
+Su Windows 10/11 non è richiesto alcun comando manuale da terminale:
 
-1. Attiva la **Verifica in due passaggi** nel tuo Account Google.
-2. Apri [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords).
-3. Inserisci un nome (es. `TriageMail`) e clicca **Crea**.
-4. Copia la password di 16 caratteri generata da Google e inseriscila nella schermata di login dell'app.
-
-### Outlook / Live / Hotmail personali (OAuth 2.0)
-Microsoft richiede **OAuth 2.0 (XOAUTH2)** per IMAP/SMTP sugli account personali (`@outlook.*`, `@live.*`, `@hotmail.*`, `@msn.com`):
-
-- **Modalità rapida (Predefinita)**: TriageMail include già un **Client ID Microsoft standard integrato** pronto all'uso. Ti basta selezionare **Outlook / Live**, cliccare **Accedi con Microsoft (OAuth2)** e confermare il codice su `microsoft.com/devicelogin`.
-- **Modalità Client ID personalizzato (Opzionale, dal Pannello Impostazioni o al Login)**:
-  1. Apri [portal.azure.com](https://portal.azure.com) → **App registrations** → **New registration**.
-  2. Nome: `TriageMail` · Tipo account: **Personal Microsoft accounts only** → **Register**.
-  3. In **Authentication** abilita **Allow public client flows = Yes** e salva.
-  4. In TriageMail apri **Impostazioni → Microsoft OAuth2 e Dati** (oppure seleziona *Usa Client ID personalizzato* nel login) e incolla il tuo **Application (client) ID**. Il refresh token viene cifrato localmente con **Windows DPAPI**.
-
----
-
-## Installazione e Avvio (Primo Avvio Guidato Automatico)
-
-### 1. Installazione guidata automatica (Consigliata)
-Al **primo avvio** su un nuovo PC non è necessario installare nulla manualmente da terminale:
-- Fai doppio clic su **`TriageMail.exe`** oppure su **`Avvia_TriageMail.bat`** (oppure esegui `python app.py`).
-- Se mancano dipendenze, si apre automaticamente la finestra **Installazione Guidata Primo Avvio**, che verifica e configura passo-passo con barra di avanzamento e log in tempo reale:
-  1. **Python 3 (3.10+)** (rilevamento automatico o installazione tramite `winget` / installer ufficiale)
-  2. **Microsoft Edge WebView2 Runtime**
-  3. **Ambiente virtuale isolato (`.venv`)**
-  4. **Librerie Python (`requirements.txt`)** e compilazione automatica del launcher nativo `TriageMail.exe`.
-- Puoi riaprire in qualsiasi momento la procedura di verifica/riparazione dipendenze avviando `TriageMail.exe --setup` oppure `python app.py --setup`.
-
-### 2. Configurazione manuale da terminale (Alternativa)
 ```powershell
 git clone git@github.com:campisone91/TriageMail.git
 cd TriageMail
-python -m venv .venv
-.\.venv\Scripts\pip.exe install -r requirements.txt
 ```
 
-### 3. Avvio rapido e System Tray
-- **Finestra desktop nativa (Windows)**: fai doppio clic su **`TriageMail.exe`** o **`Avvia_TriageMail.bat`**, oppure avvia da terminale:
+- Fai doppio clic su **`Avvia_TriageMail.bat`** (oppure su **`TriageMail.exe`** se già presente, o esegui `python app.py`).
+- Al primo avvio si aprirà automaticamente la finestra **Installazione Guidata Primo Avvio** che configurerà `.venv`, dipendenze, WebView2 Runtime e compilerà `TriageMail.exe`.
+- Per forzare in qualsiasi momento la verifica/riparazione delle dipendenze:
   ```powershell
-  .\.venv\Scripts\pythonw.exe app.py
+  .\TriageMail.exe --setup
+  # oppure
+  python app.py --setup
   ```
-- Con l'opzione **Chiudi in background** attiva (predefinita nelle Impostazioni), cliccando `X` l'app rimane attiva nella System Tray di Windows per ricevere le notifiche email; per chiuderla del tutto usa tasto destro sull'icona in basso a destra → *Esci completamente* o *Chiudi applicazione* dal menu account.
 
-### 3. (Opzionale) Compilare `TriageMail.exe` su Windows
+### 2. Configurazione manuale da terminale (Alternativa)
+```powershell
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -r requirements.txt
+.\.venv\Scripts\pythonw.exe app.py
+```
+
+### 3. Utilizzo con System Tray e opzioni CLI
+- Con **Chiudi in background** attivo (predefinito nelle Impostazioni), il pulsante `X` nasconde la finestra nella **System Tray** mantenendo attivo il monitoraggio email.
+- Fai **doppio clic** sull'icona in System Tray (o clicca su una notifica email) per riaprire la finestra; usa **tasto destro → Esci completamente** (oppure *Menu Account → Chiudi applicazione*) per terminare del tutto il processo.
+- Opzioni da riga di comando supportate da `app.py` / `TriageMail.exe`:
+  - `--minimized` — avvia l'app direttamente ridotta nella System Tray
+  - `--setup` — apre l'installazione guidata di verifica/riparazione dipendenze
+  - `--browser` — apre l'interfaccia nel browser invece della finestra desktop nativa (`app.py`)
+  - `--port 8765` — specifica la porta locale del server API (`app.py`)
+
+### 4. (Opzionale) Ricompilare manualmente `TriageMail.exe`
 ```powershell
 $wv = ".\.venv\Lib\site-packages\webview\lib"
 C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:x64 /optimize+ `
@@ -79,7 +73,47 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /
 
 ---
 
-## Test automatici
+## Configurazione Account
+
+### Gmail (Password per le app — 1 minuto)
+Per gli account Gmail è richiesta una **Password per le app** di 16 caratteri per l'accesso IMAP/SMTP:
+
+1. Attiva la **Verifica in due passaggi** nel tuo Account Google.
+2. Apri [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords).
+3. Inserisci un nome (es. `TriageMail`) e clicca **Crea**.
+4. Incolla la password di 16 caratteri nella schermata di login di TriageMail (viene cifrata localmente con Windows DPAPI).
+
+### Outlook / Live / Hotmail personali (OAuth 2.0 XOAUTH2)
+Microsoft richiede **OAuth 2.0 (Device Code Flow + XOAUTH2)** per IMAP/SMTP sugli account personali (`@outlook.*`, `@live.*`, `@hotmail.*`, `@msn.com`):
+
+- **Se il Client ID standard locale è già registrato sul PC**: seleziona **Outlook / Live**, lascia attiva l'opzione **Usa standard integrato**, clicca **Accedi con Microsoft (OAuth2)** e conferma il codice mostrato su `microsoft.com/devicelogin`.
+- **Per configurare un proprio Client ID Microsoft (Azure / Entra ID)**:
+  1. Apri [portal.azure.com](https://portal.azure.com) → **App registrations** → **New registration**.
+  2. Nome: `TriageMail` · Tipo account: **Personal Microsoft accounts only** (lascia vuoto il Redirect URI) → **Register**.
+  3. In **Authentication** imposta **Allow public client flows = Yes** e clicca **Save**.
+  4. In TriageMail apri **Impostazioni → Microsoft OAuth2 e Dati** (oppure scegli *Usa Client ID personalizzato* nella schermata di login) e inserisci l'**Application (client) ID**: verrà cifrato su disco con **Windows DPAPI** e rimarrà sempre nascosto e non copiabile.
+
+---
+
+## Scorciatoie da Tastiera
+
+| Tasto | Azione |
+| :--- | :--- |
+| `C` | Scrivi nuova email |
+| `/` | Cerca email nella cartella corrente |
+| `J` / `↓` · `K` / `↑` | Email successiva / precedente |
+| `R` / `A` / `F` | Rispondi / Rispondi a tutti / Inoltra |
+| `E` | Archivia email |
+| `S` / `U` | Aggiungi o rimuovi stella / Segna letta o non letta |
+| `Canc` | Sposta nel Cestino |
+| `,` | Apri Pannello Impostazioni Generali |
+| `?` | Mostra guida scorciatoie |
+| `Ctrl + Invio` | Invia email in composizione |
+
+---
+
+## Test Automatici
+
 ```powershell
 cd TriageMail
 .\.venv\Scripts\python.exe -m pytest -v
