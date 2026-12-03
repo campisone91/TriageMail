@@ -1,0 +1,731 @@
+<!DOCTYPE html>
+<html lang="it" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TriageMail</title>
+  <link rel="icon" type="image/x-icon" href="/static/app_icon.ico" />
+  <link rel="stylesheet" href="/static/styles.css?v=2.5" />
+</head>
+<body>
+  <!-- LOGIN VIEW -->
+  <div id="login-view" class="login-overlay">
+    <div class="login-card">
+      <div class="login-header">
+        <div class="brand-icon">
+          <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2.5" y="5" width="19" height="14" rx="2.2" stroke="var(--icon-base)"></rect>
+            <path d="M3.2 18.2 8.8 13.4M20.8 18.2l-5.6-4.8" stroke="var(--icon-base)"></path>
+            <path d="M3.2 6.2 12 13l8.8-6.8" stroke="var(--icon-blue)"></path>
+            <circle cx="19.5" cy="5.8" r="2.3" fill="var(--icon-coral)" stroke="none"></circle>
+          </svg>
+        </div>
+        <div>
+          <h1>TriageMail</h1>
+          <p class="subtitle">Client email moderno, sicuro e multi-account</p>
+        </div>
+      </div>
+
+      <div id="saved-accounts-quick" class="saved-accounts-quick hidden">
+        <div class="quick-title">Account salvati</div>
+        <div id="saved-accounts-quick-list" class="quick-list"></div>
+      </div>
+
+      <form id="login-form" class="login-form">
+        <div class="form-group">
+          <label for="login-email">Indirizzo email</label>
+          <input id="login-email" type="email" placeholder="nome@esempio.com" required autocomplete="email" />
+        </div>
+
+        <div class="form-group">
+          <label for="login-label">Nome account (opzionale)</label>
+          <input id="login-label" type="text" placeholder="es. Personale, Lavoro..." />
+        </div>
+
+        <div class="form-group">
+          <label for="login-password">Password per le app (16 caratteri)</label>
+          <div class="password-wrap">
+            <input id="login-password" type="password" placeholder="xxxx xxxx xxxx xxxx" required autocomplete="current-password" />
+            <button type="button" id="toggle-password" class="icon-btn" title="Mostra/nascondi">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"></path>
+                <circle cx="12" cy="12" r="3"></circle>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="login-download-dir">Cartella salvataggio allegati</label>
+          <input id="login-download-dir" type="text" placeholder="C:\Users\...\Downloads\TriageMailAttachments" />
+        </div>
+
+        <label class="checkbox-row">
+          <input id="login-remember" type="checkbox" checked />
+          <span>Salva questo account su questo PC (cifrato con Windows DPAPI)</span>
+        </label>
+
+        <div id="login-error" class="alert-error hidden"></div>
+
+        <button type="submit" id="login-submit" class="btn btn-primary btn-full">
+          Accedi
+        </button>
+      </form>
+
+      <details class="help-box">
+        <summary>Come ottenere la Password per le app (Gmail)?</summary>
+        <ol>
+          <li>Attiva la <strong>Verifica in due passaggi</strong> nel tuo Account Google.</li>
+          <li>Vai su <strong>myaccount.google.com/apppasswords</strong>.</li>
+          <li>Crea una nuova password (es. nome: <em>TriageMail</em>).</li>
+          <li>Copia il codice di 16 caratteri qui sopra (puoi incollarlo anche con gli spazi).</li>
+        </ol>
+      </details>
+    </div>
+  </div>
+
+  <!-- MAIN APP VIEW -->
+  <div id="app-view" class="app-shell hidden">
+    <!-- SIDEBAR -->
+    <aside class="sidebar" id="sidebar-pane">
+      <div class="sidebar-top">
+        <!-- ACCOUNT SWITCHER -->
+        <div class="account-switcher-wrap">
+          <button id="account-switcher-btn" class="account-switcher-btn" title="Cambia o gestisci account">
+            <div id="active-account-avatar" class="acc-avatar">A</div>
+            <div class="acc-info">
+              <span id="active-account-label" class="acc-label">Account</span>
+              <span id="active-account-email" class="acc-email">nome@esempio.com</span>
+            </div>
+            <svg class="chevron-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m7 15 5 5 5-5"></path>
+              <path d="m7 9 5-5 5 5"></path>
+            </svg>
+          </button>
+
+          <div id="account-menu" class="account-menu hidden">
+            <div class="account-menu-header">Account configurati</div>
+            <div id="account-menu-list" class="account-menu-list"></div>
+            <div class="account-menu-divider"></div>
+            <button id="btn-account-settings" class="account-menu-action" type="button">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" stroke="var(--icon-base)"></path>
+                <circle cx="12" cy="12" r="3.2" stroke="var(--icon-blue)"></circle>
+              </svg>
+              <span>Firma e impostazioni account</span>
+            </button>
+            <button id="btn-add-account" class="account-menu-action" type="button">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10"></circle>
+                <path d="M12 8v8M8 12h8"></path>
+              </svg>
+              <span>Aggiungi account</span>
+            </button>
+            <div class="account-menu-divider"></div>
+            <button id="btn-shutdown-server" class="account-menu-action danger-text" type="button" title="Chiude l'applicazione e disconnette la sessione">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
+                <line x1="12" x2="12" y1="2" y2="12"></line>
+              </svg>
+              <span>Chiudi applicazione</span>
+            </button>
+          </div>
+        </div>
+
+        <button id="btn-compose" class="btn btn-primary btn-compose" title="Scrivi nuova email (Scorciatoia: C)">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M7.5 3.5v9M3 8h9" stroke="var(--icon-blue)"></path>
+            <rect x="11" y="13" width="10.2" height="7.5" rx="1.2" stroke="var(--icon-blue)"></rect>
+            <path d="m11.4 13.6 4.7 3.5 4.7-3.5" stroke="var(--icon-blue)"></path>
+            <path d="M18.6 4.6a1.35 1.35 0 0 1 1.9 1.9l-4.1 4.1-2.4.5.5-2.4 4.1-4.1Z" stroke="var(--icon-coral)"></path>
+          </svg>
+          <span>Scrivi email</span>
+        </button>
+
+        <button id="btn-senders-view" class="btn btn-secondary btn-senders-nav" type="button" title="Raggruppa tutte le email per mittente e oggetto ed elimina in blocco">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="5.5" y="3" width="13.5" height="18" rx="2" stroke="var(--icon-base)"></rect>
+            <path d="M3.2 7h3.2M3.2 10.5h3.2M3.2 14h3.2M3.2 17.5h3.2" stroke="var(--icon-base)"></path>
+            <path d="M19 7.2h2.2v2.6H19M19 13.2h2.2v2.6H19" stroke="var(--icon-coral)"></path>
+            <circle cx="12.3" cy="10" r="2.2" stroke="var(--icon-blue)"></circle>
+            <path d="M8.8 16.8c.55-2 1.85-3 3.5-3s2.95 1 3.5 3" stroke="var(--icon-blue)"></path>
+          </svg>
+          <span>Raggruppa per mittente</span>
+        </button>
+      </div>
+
+      <nav id="folder-list" class="folder-list" aria-label="Cartelle"></nav>
+
+      <div class="sidebar-footer">
+        <button id="btn-theme" class="btn btn-ghost btn-sm icon-label-btn" title="Cambia tema chiaro/scuro">
+          <span id="theme-icon-wrap"></span>
+          <span>Tema</span>
+        </button>
+        <button id="btn-open-downloads" class="btn btn-ghost btn-sm icon-label-btn" title="Apri cartella allegati">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"></path>
+          </svg>
+          <span>Allegati</span>
+        </button>
+        <button id="btn-shortcuts" class="icon-btn" title="Scorciatoie da tastiera (?)">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"></circle>
+            <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path>
+            <line x1="12" x2="12.01" y1="17" y2="17"></line>
+          </svg>
+        </button>
+        <button id="btn-logout" class="btn btn-ghost btn-sm icon-label-btn danger-text" title="Disconnetti">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+            <polyline points="16 17 21 12 16 7"></polyline>
+            <line x1="21" x2="9" y1="12" y2="12"></line>
+          </svg>
+          <span>Esci</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- RESIZER 1 -->
+    <div id="resizer-sidebar" class="pane-resizer" title="Trascina per ridimensionare la barra laterale"></div>
+
+    <!-- MESSAGE LIST PANE -->
+    <section class="list-pane" id="list-pane">
+      <div class="list-toolbar">
+        <form id="search-form" class="search-box">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="10.5" cy="10.5" r="6.8" stroke="var(--icon-base)"></circle>
+            <path d="M10.5 6.3a4.2 4.2 0 0 1 3.6 2.1" stroke="var(--icon-blue)"></path>
+            <path d="m15.6 15.6 5.2 5.2" stroke="var(--icon-base)"></path>
+          </svg>
+          <input id="search-input" type="search" placeholder="Cerca email ( / ) es. from:, has:attachment..." />
+        </form>
+        <button id="btn-notifications" class="icon-btn" title="Attiva notifiche desktop nuove email">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"></path>
+            <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"></path>
+          </svg>
+        </button>
+        <button id="btn-toggle-threads" class="icon-btn" title="Raggruppa per conversazione">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+            <path d="M8 9h8"></path>
+            <path d="M8 13h5"></path>
+          </svg>
+        </button>
+        <button id="btn-refresh" class="icon-btn" title="Aggiorna adesso">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"></path>
+            <path d="M21 3v5h-5"></path>
+          </svg>
+        </button>
+      </div>
+
+      <div class="list-subheader">
+        <div class="folder-heading-wrap">
+          <input type="checkbox" id="select-all-checkbox" class="row-checkbox" title="Seleziona tutte le email della pagina" />
+          <span id="current-folder-title" class="folder-heading">Posta in arrivo</span>
+          <span id="live-indicator" class="live-pill hidden" title="Aggiornamento automatico in tempo reale attivo">
+            <span class="live-dot"></span>Live
+          </span>
+          <button type="button" id="btn-empty-trash" class="btn btn-danger btn-xs hidden" title="Elimina definitivamente tutte le email nel Cestino">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 6.5h16"></path>
+              <path d="M9.5 6.5V4.5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v2"></path>
+              <path d="M6 6.5 7.2 20a1.5 1.5 0 0 0 1.5 1.4h6.6a1.5 1.5 0 0 0 1.5-1.4L18 6.5"></path>
+              <path d="M10 10.5l.4 7M12 10.5v7M14 10.5l-.4 7"></path>
+            </svg>
+            <span>Svuota Cestino</span>
+          </button>
+        </div>
+        <div class="pagination">
+          <span id="pagination-info" class="muted">0</span>
+          <button id="btn-prev-page" class="icon-btn" title="Pagina precedente" disabled>
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m15 18-6-6 6-6"></path>
+            </svg>
+          </button>
+          <button id="btn-next-page" class="icon-btn" title="Pagina successiva" disabled>
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m9 18 6-6-6-6"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- BULK ACTIONS BAR -->
+      <div id="bulk-bar" class="bulk-bar hidden">
+        <span id="bulk-count" class="bulk-count">0 selezionate</span>
+        <div class="bulk-actions">
+          <button type="button" id="bulk-archive" class="btn btn-secondary btn-xs" title="Archivia">Archivia</button>
+          <button type="button" id="bulk-read" class="btn btn-secondary btn-xs" title="Segna come lette">Lette</button>
+          <button type="button" id="bulk-unread" class="btn btn-secondary btn-xs" title="Segna come non lette">Non lette</button>
+          <button type="button" id="bulk-spam" class="btn btn-secondary btn-xs" title="Segnala Spam">Spam</button>
+          <select id="bulk-move-select" class="bulk-select" title="Sposta nella cartella...">
+            <option value="">Sposta in...</option>
+          </select>
+          <button type="button" id="bulk-delete" class="btn btn-danger btn-xs" title="Elimina selezionate">Elimina</button>
+        </div>
+      </div>
+
+      <div id="message-list" class="message-list"></div>
+    </section>
+
+    <!-- RESIZER 2 -->
+    <div id="resizer-list" class="pane-resizer" title="Trascina per ridimensionare la lista email"></div>
+
+    <!-- READER PANE -->
+    <main id="reader-pane" class="reader-pane">
+      <div id="reader-empty" class="reader-empty">
+        <div class="empty-illustration">
+          <svg viewBox="0 0 24 24" width="42" height="42" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="4" width="20" height="16" rx="3"></rect>
+            <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"></path>
+          </svg>
+        </div>
+        <p class="empty-title">Nessuna email selezionata</p>
+        <p class="empty-sub">Scegli un messaggio dalla lista o premi <strong>?</strong> per vedere le scorciatoie da tastiera.</p>
+      </div>
+
+      <div id="reader-loading" class="reader-empty hidden">
+        <div class="spinner"></div>
+        <p>Caricamento email...</p>
+      </div>
+
+      <div id="reader-content" class="reader-content hidden">
+        <div class="reader-toolbar">
+          <div class="toolbar-group">
+            <button id="btn-edit-draft" class="btn btn-primary btn-sm hidden">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M14 3H6a1.5 1.5 0 0 0-1.5 1.5v15A1.5 1.5 0 0 0 6 21h10.5a1.5 1.5 0 0 0 1.5-1.5V14" stroke="var(--icon-base)"></path>
+                <path d="M14 3v4h4M14 3l4 4" stroke="var(--icon-base)"></path>
+                <path d="M18.8 7.8a1.6 1.6 0 0 1 2.3 2.3L13.5 17.7l-3.2.8.8-3.2 7.7-7.5Z" stroke="var(--icon-blue)"></path>
+              </svg>
+              <span>Continua bozza</span>
+            </button>
+            <button id="btn-reply" class="btn btn-secondary btn-sm" title="Rispondi (R)">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="9 17 4 12 9 7"></polyline>
+                <path d="M20 18v-2a4 4 0 0 0-4-4H4"></path>
+              </svg>
+              <span>Rispondi</span>
+            </button>
+            <button id="btn-reply-all" class="btn btn-secondary btn-sm" title="Rispondi a tutti (A)">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="7 17 2 12 7 7"></polyline>
+                <polyline points="12 17 7 12 12 7"></polyline>
+                <path d="M22 18v-2a4 4 0 0 0-4-4H7"></path>
+              </svg>
+              <span>Rispondi a tutti</span>
+            </button>
+            <button id="btn-forward" class="btn btn-secondary btn-sm" title="Inoltra (F)">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="15 17 20 12 15 7"></polyline>
+                <path d="M4 18v-2a4 4 0 0 1 4-4h12"></path>
+              </svg>
+              <span>Inoltra</span>
+            </button>
+          </div>
+          <div class="toolbar-group">
+            <button id="btn-archive" class="btn btn-ghost btn-sm" title="Archivia (E)">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 9h16v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V9Z" stroke="var(--icon-base)"></path>
+                <path d="M4 9l2.5-4.5h11L20 9M9.5 12h5" stroke="var(--icon-base)"></path>
+                <path d="M12 14.2v4.3m-2.2-2 2.2 2.2 2.2-2.2" stroke="var(--icon-blue)"></path>
+              </svg>
+              <span>Archivia</span>
+            </button>
+            <select id="reader-move-select" class="bulk-select" title="Sposta messaggio nella cartella...">
+              <option value="">Sposta...</option>
+            </select>
+            <button id="btn-toggle-read" class="btn btn-ghost btn-sm" title="Segna come non letta / letta (U)">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2.5" y="5" width="19" height="14" rx="2" stroke="var(--icon-base)"></rect>
+                <path d="M3 6l9 7 9-7" stroke="var(--icon-blue)"></path>
+              </svg>
+              <span id="toggle-read-label">Non letta</span>
+            </button>
+            <button id="btn-toggle-star" class="icon-btn" title="Speciale (S)"></button>
+            <button id="btn-delete" class="btn btn-danger btn-sm" title="Elimina (Canc)">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 6.5h16"></path>
+                <path d="M9.5 6.5V4.5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v2"></path>
+                <path d="M6 6.5 7.2 20a1.5 1.5 0 0 0 1.5 1.4h6.6a1.5 1.5 0 0 0 1.5-1.4L18 6.5"></path>
+                <path d="M10 10.5l.4 7M12 10.5v7M14 10.5l-.4 7"></path>
+              </svg>
+              <span>Elimina</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="email-header">
+          <div class="subject-row">
+            <h2 id="email-subject" class="email-subject"></h2>
+            <span id="thread-count-pill" class="thread-pill hidden"></span>
+          </div>
+
+          <!-- CONVERSATION THREAD PILLS / STACK -->
+          <div id="thread-switcher-bar" class="thread-switcher-bar hidden"></div>
+
+          <div class="email-meta-row">
+            <div id="email-avatar" class="avatar"></div>
+            <div class="email-meta-details">
+              <div class="meta-line">
+                <strong id="email-from-name"></strong>
+                <span id="email-from-addr" class="muted"></span>
+              </div>
+              <div class="meta-line muted small">
+                <span>A: <span id="email-to"></span></span>
+                <span id="email-cc-wrap" class="hidden"> · Cc: <span id="email-cc"></span></span>
+              </div>
+            </div>
+            <div id="email-date" class="email-date muted"></div>
+          </div>
+        </div>
+
+        <!-- EXTERNAL IMAGES PRIVACY BANNER -->
+        <div id="external-images-banner" class="privacy-banner hidden">
+          <span>Le immagini remote di questa email sono state bloccate per proteggere la tua privacy.</span>
+          <button type="button" id="btn-allow-images" class="btn btn-secondary btn-xs">Mostra immagini esterne</button>
+        </div>
+
+        <div id="attachments-section" class="attachments-section hidden">
+          <div class="attachments-header">
+            <span class="attachments-title-wrap">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"></path>
+              </svg>
+              <span id="attachments-title" class="attachments-title">Allegati</span>
+            </span>
+            <div class="attachments-actions">
+              <button id="btn-save-all-att" class="btn btn-secondary btn-xs">Salva tutti su PC</button>
+              <button id="btn-open-att-folder" class="btn btn-ghost btn-xs">Apri cartella</button>
+            </div>
+          </div>
+          <div id="attachments-list" class="attachments-list"></div>
+        </div>
+
+        <div class="email-body-wrap">
+          <iframe id="email-iframe" class="email-iframe hidden" sandbox="allow-popups"></iframe>
+          <pre id="email-text-body" class="email-text-body hidden"></pre>
+        </div>
+      </div>
+    </main>
+
+    <!-- SENDERS & SUBJECTS GROUPING PAGE -->
+    <section id="senders-pane" class="senders-pane hidden">
+      <div class="senders-header">
+        <div class="senders-title-group">
+          <button type="button" id="btn-close-senders-view" class="btn btn-ghost btn-sm" title="Torna alla vista posta standard">
+            ← Torna alle email
+          </button>
+          <div>
+            <h2>Raggruppamento per Mittente e Oggetto</h2>
+            <p id="senders-stats-text" class="muted small">Seleziona mittenti o singoli oggetti per eliminarli in blocco</p>
+          </div>
+        </div>
+
+        <form id="senders-scan-form" class="senders-scan-controls">
+          <select id="senders-folder-select" class="bulk-select senders-folder-select" title="Cartella da analizzare"></select>
+          <input id="senders-imap-query" type="search" placeholder="Filtro di ricerca opzionale (es. older_than:1y)" />
+          <button type="submit" id="btn-reload-senders" class="btn btn-primary btn-sm">Analizza cartella</button>
+          <button type="button" id="btn-senders-empty-trash" class="btn btn-danger btn-sm hidden">Svuota Cestino</button>
+        </form>
+      </div>
+
+      <div class="senders-toolbar">
+        <label class="checkbox-row senders-select-all-wrap">
+          <input type="checkbox" id="senders-select-all" class="row-checkbox" />
+          <span>Seleziona visibili</span>
+        </label>
+
+        <div class="search-box senders-filter-box">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="10.5" cy="10.5" r="6.8" stroke="var(--icon-base)"></circle>
+            <path d="M10.5 6.3a4.2 4.2 0 0 1 3.6 2.1" stroke="var(--icon-blue)"></path>
+            <path d="m15.6 15.6 5.2 5.2" stroke="var(--icon-base)"></path>
+          </svg>
+          <input id="senders-filter-input" type="search" placeholder="Filtra istantaneamente per indirizzo mittente, nome o subject..." />
+        </div>
+
+        <select id="senders-sort-select" class="bulk-select" title="Ordina raggruppamenti">
+          <option value="count_desc">Più email prima</option>
+          <option value="date_desc">Più recenti prima</option>
+          <option value="email_asc">Indirizzo mittente (A → Z)</option>
+          <option value="size_desc">Dimensione totale</option>
+        </select>
+
+        <button type="button" id="btn-expand-all-senders" class="btn btn-secondary btn-xs">Espandi tutti</button>
+        <button type="button" id="btn-collapse-all-senders" class="btn btn-secondary btn-xs">Comprimi tutti</button>
+      </div>
+
+      <!-- SENDERS BULK DELETE BAR -->
+      <div id="senders-bulk-bar" class="senders-bulk-bar hidden">
+        <div class="senders-bulk-info">
+          <strong id="senders-selected-count">0 email selezionate</strong>
+          <span id="senders-selected-size" class="muted small"></span>
+        </div>
+        <div class="toolbar-group">
+          <button type="button" id="btn-senders-clear-sel" class="btn btn-ghost btn-xs">Deseleziona tutto</button>
+          <button type="button" id="btn-senders-trash" class="btn btn-danger btn-sm">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 6h18"></path>
+              <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path>
+              <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path>
+            </svg>
+            <span id="btn-senders-trash-label">Sposta selezione nel Cestino</span>
+          </button>
+          <button type="button" id="btn-senders-delete-perm" class="btn btn-secondary btn-xs danger-text" title="Elimina definitivamente senza passare dal Cestino">
+            Elimina definitivamente
+          </button>
+        </div>
+      </div>
+
+      <div id="senders-tree-list" class="senders-tree-list"></div>
+    </section>
+  </div>
+
+  <!-- COMPOSE / REPLY / FORWARD / DRAFT MODAL -->
+  <div id="compose-modal" class="modal-backdrop hidden">
+    <div id="compose-card" class="modal-card">
+      <div id="compose-drop-overlay" class="drop-overlay hidden">
+        <div class="drop-overlay-inner">Rilascia qui i file per allegarli</div>
+      </div>
+
+      <div class="modal-header">
+        <div class="compose-header-title">
+          <h3 id="compose-title">Nuova email</h3>
+          <span id="draft-status-label" class="muted small"></span>
+        </div>
+        <button id="compose-close" class="icon-btn" title="Chiudi">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 6 6 18M6 6l12 12"></path>
+          </svg>
+        </button>
+      </div>
+
+      <form id="compose-form" class="compose-form">
+        <div class="compose-field autocomplete-wrap">
+          <label for="compose-to">A</label>
+          <input id="compose-to" type="text" placeholder="destinatario@esempio.com (separati da virgola)" autocomplete="off" required />
+          <div id="suggest-to" class="contacts-suggest hidden"></div>
+        </div>
+        <div class="compose-field autocomplete-wrap">
+          <label for="compose-cc">Cc</label>
+          <input id="compose-cc" type="text" placeholder="opzionale (separati da virgola)" autocomplete="off" />
+          <div id="suggest-cc" class="contacts-suggest hidden"></div>
+        </div>
+        <div class="compose-field autocomplete-wrap">
+          <label for="compose-bcc">Ccn</label>
+          <input id="compose-bcc" type="text" placeholder="opzionale" autocomplete="off" />
+          <div id="suggest-bcc" class="contacts-suggest hidden"></div>
+        </div>
+        <div class="compose-field">
+          <label for="compose-subject">Oggetto</label>
+          <input id="compose-subject" type="text" placeholder="Oggetto dell'email" />
+        </div>
+
+        <!-- RICH TEXT EDITOR -->
+        <div class="editor-container">
+          <div class="editor-toolbar">
+            <button type="button" class="fmt-btn" data-cmd="bold" title="Grassetto (Ctrl+B)"><strong>B</strong></button>
+            <button type="button" class="fmt-btn" data-cmd="italic" title="Corsivo (Ctrl+I)"><em>I</em></button>
+            <button type="button" class="fmt-btn" data-cmd="underline" title="Sottolineato (Ctrl+U)"><u>U</u></button>
+            <span class="fmt-sep"></span>
+            <button type="button" class="fmt-btn" data-cmd="insertUnorderedList" title="Elenco puntato">• Lista</button>
+            <button type="button" class="fmt-btn" data-cmd="insertOrderedList" title="Elenco numerato">1. Lista</button>
+            <button type="button" class="fmt-btn" id="btn-insert-link" title="Inserisci link">Link</button>
+            <span class="fmt-sep"></span>
+            <button type="button" class="fmt-btn" data-cmd="removeFormat" title="Pulisci formattazione">Tx</button>
+          </div>
+          <div id="compose-editor" class="compose-editor" contenteditable="true" data-placeholder="Scrivi qui il tuo messaggio (puoi anche trascinare allegati nella finestra)..."></div>
+        </div>
+
+        <div id="forward-attachments-box" class="forward-attachments-box hidden">
+          <div class="small muted">Allegati originali da inoltrare:</div>
+          <div id="forward-attachments-list" class="forward-att-chips"></div>
+        </div>
+
+        <div class="compose-attachments-row">
+          <label class="btn btn-secondary btn-sm file-btn">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"></path>
+            </svg>
+            <span>Aggiungi allegati</span>
+            <input id="compose-files" type="file" multiple hidden />
+          </label>
+          <span id="compose-size-meter" class="muted small">0 B / 25 MB</span>
+          <div id="compose-file-list" class="compose-file-list"></div>
+        </div>
+
+        <div id="compose-error" class="alert-error hidden"></div>
+
+        <div class="modal-footer compose-footer-split">
+          <button type="button" id="compose-save-draft" class="btn btn-secondary">Salva in Bozze</button>
+          <div class="toolbar-group">
+            <button type="button" id="compose-cancel" class="btn btn-ghost">Scarta</button>
+            <button type="submit" id="compose-send" class="btn btn-primary" title="Invia (Ctrl+Invio)">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="m22 2-7 20-4-9-9-4Z"></path>
+                <path d="M22 2 11 13"></path>
+              </svg>
+              <span>Invia email</span>
+            </button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ADD ACCOUNT MODAL -->
+  <div id="account-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3>Aggiungi account</h3>
+        <button id="account-modal-close" class="icon-btn" title="Chiudi">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 6 6 18M6 6l12 12"></path>
+          </svg>
+        </button>
+      </div>
+
+      <form id="add-account-form" class="compose-form">
+        <div class="form-group">
+          <label for="add-acc-email">Indirizzo email</label>
+          <input id="add-acc-email" type="email" placeholder="altro.account@esempio.com" required />
+        </div>
+        <div class="form-group">
+          <label for="add-acc-label">Nome account (opzionale)</label>
+          <input id="add-acc-label" type="text" placeholder="es. Lavoro, Personale..." />
+        </div>
+        <div class="form-group">
+          <label for="add-acc-password">Password per le app (16 caratteri)</label>
+          <input id="add-acc-password" type="password" placeholder="xxxx xxxx xxxx xxxx" required />
+        </div>
+        <div class="form-group">
+          <label for="add-acc-download-dir">Cartella salvataggio allegati</label>
+          <input id="add-acc-download-dir" type="text" />
+        </div>
+
+        <div id="add-acc-error" class="alert-error hidden"></div>
+
+        <div class="modal-footer">
+          <button type="button" id="account-modal-cancel" class="btn btn-ghost">Annulla</button>
+          <button type="submit" id="add-acc-submit" class="btn btn-primary">Salva e accedi</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ACCOUNT SETTINGS & SIGNATURE MODAL -->
+  <div id="settings-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3>Impostazioni account e firma</h3>
+        <button id="settings-modal-close" class="icon-btn" title="Chiudi">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 6 6 18M6 6l12 12"></path>
+          </svg>
+        </button>
+      </div>
+      <form id="settings-form" class="compose-form">
+        <div class="form-group">
+          <label for="settings-label">Nome visualizzato account</label>
+          <input id="settings-label" type="text" placeholder="es. Ufficio" />
+        </div>
+        <div class="form-group">
+          <label for="settings-download-dir">Cartella allegati per questo account</label>
+          <input id="settings-download-dir" type="text" />
+        </div>
+        <div class="form-group">
+          <label for="settings-signature">Firma automatica email (testo semplice o righe multiple)</label>
+          <textarea id="settings-signature" rows="5" placeholder="Cordiali saluti,&#10;Mario Rossi"></textarea>
+        </div>
+        <div id="settings-error" class="alert-error hidden"></div>
+        <div class="modal-footer">
+          <button type="button" id="settings-cancel" class="btn btn-ghost">Annulla</button>
+          <button type="submit" id="settings-submit" class="btn btn-primary">Salva impostazioni</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ATTACHMENT PREVIEW MODAL -->
+  <div id="preview-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="preview-title">Anteprima allegato</h3>
+        <div class="toolbar-group">
+          <a id="preview-download-link" class="btn btn-secondary btn-xs" href="#" download>Scarica</a>
+          <button id="preview-close" class="icon-btn" title="Chiudi">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 6 6 18M6 6l12 12"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div id="preview-body" class="preview-body"></div>
+    </div>
+  </div>
+
+  <!-- KEYBOARD SHORTCUTS MODAL -->
+  <div id="shortcuts-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3>Scorciatoie da tastiera</h3>
+        <button id="shortcuts-close" class="icon-btn" title="Chiudi">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 6 6 18M6 6l12 12"></path>
+          </svg>
+        </button>
+      </div>
+      <div class="shortcuts-grid">
+        <div><kbd>C</kbd> Nuova email</div>
+        <div><kbd>/</kbd> Cerca email</div>
+        <div><kbd>J</kbd> / <kbd>↓</kbd> Email successiva</div>
+        <div><kbd>K</kbd> / <kbd>↑</kbd> Email precedente</div>
+        <div><kbd>R</kbd> Rispondi</div>
+        <div><kbd>A</kbd> Rispondi a tutti</div>
+        <div><kbd>F</kbd> Inoltra</div>
+        <div><kbd>E</kbd> Archivia</div>
+        <div><kbd>S</kbd> Aggiungi/rimuovi stella</div>
+        <div><kbd>U</kbd> Segna letta/non letta</div>
+        <div><kbd>Canc</kbd> Sposta nel Cestino</div>
+        <div><kbd>Ctrl</kbd>+<kbd>Invio</kbd> Invia email</div>
+        <div style="grid-column: 1 / -1;"><kbd>Trascina</kbd> Email su Cartella / Cestino / Spam / Speciali</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- CUSTOM CONFIRM / PROMPT DIALOG MODAL -->
+  <div id="dialog-modal" class="modal-backdrop dialog-backdrop hidden">
+    <div id="dialog-card" class="dialog-card" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+      <div class="dialog-body">
+        <div id="dialog-icon" class="dialog-icon-badge"></div>
+        <div class="dialog-content">
+          <h3 id="dialog-title" class="dialog-title">Conferma</h3>
+          <p id="dialog-message" class="dialog-message"></p>
+
+          <div id="dialog-input-wrap" class="dialog-input-wrap hidden">
+            <input id="dialog-input" type="text" autocomplete="off" />
+          </div>
+
+          <label id="dialog-checkbox-wrap" class="checkbox-row dialog-checkbox-wrap hidden">
+            <input id="dialog-checkbox" type="checkbox" class="row-checkbox" />
+            <span id="dialog-checkbox-label"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="dialog-footer">
+        <button type="button" id="dialog-cancel-btn" class="btn btn-secondary">Annulla</button>
+        <button type="button" id="dialog-confirm-btn" class="btn btn-primary">Conferma</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOAST CONTAINER -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/static/app.js?v=2.5"></script>
+</body>
+</html>

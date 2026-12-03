@@ -1,0 +1,28 @@
+# Ambiente virtuale e cache Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Configurazioni locali, credenziali e database cache (MAI committare)
+.triagemail_config.json
+.gmail_config.json
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+
+# Binari compilati localmente
+*.exe
+*.pdb
+
+# File temporanei OS / editor
+.DS_Store
+Thumbs.db
+*.log
