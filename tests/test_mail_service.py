@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import email
 import json
+import os
 import sys
+import time
 from email.message import EmailMessage
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -587,5 +589,428 @@ def test_empty_trash_and_app_icon():
     assert res["deleted_count"] == 3
     mock_imap.expunge.assert_called_once()
 
+
+
+
+def test_outlook_provider_detection_and_oauth_config(tmp_path):
+    """Verifica rilevamento provider Outlook/Live/Hotmail e cifratura DPAPI del refresh token."""
+    import backend.config as cfg_mod
+
+    assert cfg_mod.detect_provider("utente@outlook.com") == "outlook"
+    assert cfg_mod.detect_provider("utente@outlook.it") == "outlook"
+    assert cfg_mod.detect_provider("utente@live.it") == "outlook"
+    assert cfg_mod.detect_provider("utente@hotmail.com") == "outlook"
+    assert cfg_mod.detect_provider("utente@msn.com") == "outlook"
+    assert cfg_mod.detect_provider("utente@gmail.com") == "gmail"
+
+    fake_file = tmp_path / ".triagemail_config.json"
+    with patch.object(cfg_mod, "CONFIG_FILE", fake_file):
+        cfg_mod.upsert_account(
+            email="mio.account@live.it",
+            label="Live Personale",
+            provider="outlook",
+            auth_type="oauth2",
+            oauth_client_id="11111111-2222-3333-4444-555555555555",
+            oauth_refresh_token="refresh_secret_token_xyz",
+            set_active=True,
+        )
+
+        # Nessun secret esposto con include_secrets=False
+        public_list = cfg_mod.list_accounts(include_secrets=False)
+        assert len(public_list) == 1
+        assert public_list[0]["provider"] == "outlook"
+        assert public_list[0]["auth_type"] == "oauth2"
+        assert public_list[0]["has_oauth_token"] is True
+        assert "oauth_refresh_token" not in public_list[0]
+
+        # Su Windows il refresh token deve essere cifrato con DPAPI su disco
+        raw_disk = fake_file.read_text(encoding="utf-8")
+        if os.name == "nt":
+            assert "refresh_secret_token_xyz" not in raw_disk
+            assert "dpapi:" in raw_disk
+
+        # Decifratura e rotazione refresh token
+        acc = cfg_mod.get_account("mio.account@live.it")
+        assert acc is not None
+        assert acc["oauth_refresh_token"] == "refresh_secret_token_xyz"
+        assert acc["oauth_client_id"] == "11111111-2222-3333-4444-555555555555"
+
+        cfg_mod.update_account_oauth_token("mio.account@live.it", "rotated_refresh_token_999")
+        acc2 = cfg_mod.get_account("mio.account@live.it")
+        assert acc2["oauth_refresh_token"] == "rotated_refresh_token_999"
+
+
+def test_outlook_imap_xoauth2_archive_and_smtp_starttls():
+    """Verifica login IMAP XOAUTH2, archiviazione su cartella Archive e invio SMTP STARTTLS + XOAUTH2."""
+    svc = MailService()
+    mock_imap = MagicMock()
+    mock_imap.list.return_value = (
+        "OK",
+        [
+            b'(\\HasNoChildren) "/" "Inbox"',
+            b'(\\HasNoChildren \\Archive) "/" "Archive"',
+            b'(\\HasNoChildren \\Sent) "/" "Sent"',
+            b'(\\HasNoChildren \\Drafts) "/" "Drafts"',
+            b'(\\HasNoChildren \\Trash) "/" "Deleted"',
+            b'(\\HasNoChildren \\Junk) "/" "Junk"',
+        ],
+    )
+    mock_imap.noop.return_value = ("OK", [b"NOOP completed"])
+    mock_imap.select.return_value = ("OK", [b"10"])
+    mock_imap.uid.side_effect = [
+        ("OK", [b"COPY completed"]),  # COPY to Archive
+        ("OK", [b"STORE completed"]),  # STORE +FLAGS (\Deleted)
+    ]
+
+    with patch("backend.mail_service.imaplib.IMAP4_SSL", return_value=mock_imap) as mock_imap_cls:
+        res = svc.connect_oauth(
+            email_address="utente@outlook.it",
+            client_id="client-123",
+            access_token="access-token-abc",
+            refresh_token="refresh-token-def",
+            expires_at=time.time() + 3600,
+            provider="outlook",
+        )
+
+    mock_imap_cls.assert_called_once_with("outlook.office365.com", 993)
+    assert mock_imap.authenticate.call_count == 1
+    assert mock_imap.authenticate.call_args[0][0] == "XOAUTH2"
+    assert res["provider"] == "outlook"
+    assert svc.supports_gm_ext is False
+    assert svc._archive_folder == "Archive"
+
+    # Archiviazione Outlook: DEVE copiare su Archive prima di marcare \Deleted + expunge
+    arch = svc.bulk_action("Inbox", ["42"], "archive")
+    assert arch["count"] == 1
+    assert mock_imap.uid.call_args_list[0][0][0] == "COPY"
+    assert '"Archive"' in mock_imap.uid.call_args_list[0][0][2]
+    mock_imap.expunge.assert_called_once()
+
+    # Invio SMTP STARTTLS su smtp-mail.outlook.com:587 con AUTH XOAUTH2
+    mock_smtp = MagicMock()
+    mock_smtp.docmd.return_value = (235, b"2.7.0 Authentication successful")
+    mock_smtp_cm = MagicMock()
+    mock_smtp_cm.__enter__.return_value = mock_smtp
+    mock_smtp_cm.__exit__.return_value = False
+
+    with patch("backend.mail_service.smtplib.SMTP", return_value=mock_smtp_cm) as mock_smtp_cls:
+        sent = svc.send_email(
+            to="dest@example.com",
+            subject="Test Outlook",
+            body="Ciao da Outlook!",
+        )
+
+    mock_smtp_cls.assert_called_once_with("smtp-mail.outlook.com", 587, timeout=30)
+    mock_smtp.starttls.assert_called_once()
+    assert mock_smtp.docmd.call_args[0][0] == "AUTH"
+    assert mock_smtp.docmd.call_args[0][1].startswith("XOAUTH2 ")
+    mock_smtp.send_message.assert_called_once()
+    assert sent["status"] == "sent"
+
+
+def test_outlook_oauth_api_endpoints(tmp_path):
+    """Verifica gli endpoint /api/oauth/outlook/start e /api/oauth/outlook/poll."""
+    import backend.config as cfg_mod
+    import backend.server as srv_mod
+
+    client = TestClient(app)
+    headers = {"X-CSRF-Token": SESSION_CSRF_TOKEN}
+    fake_cfg = tmp_path / ".triagemail_config.json"
+
+    with (
+        patch.object(cfg_mod, "CONFIG_FILE", fake_cfg),
+        patch.object(
+            srv_mod,
+            "start_device_code_flow",
+            return_value={
+                "device_code": "dev-code-123",
+                "user_code": "ABCD-1234",
+                "verification_uri": "https://microsoft.com/devicelogin",
+                "expires_in": 900,
+                "interval": 5,
+                "message": "Go to devicelogin",
+            },
+        ),
+        patch.object(
+            srv_mod,
+            "poll_device_code_token",
+            side_effect=[
+                {"status": "pending", "slow_down": False},
+                {
+                    "status": "authorized",
+                    "access_token": "tok-access",
+                    "refresh_token": "tok-refresh",
+                    "expires_at": time.time() + 3600,
+                },
+            ],
+        ),
+        patch.object(
+            mail_service,
+            "connect_oauth",
+            return_value={
+                "email": "mario@live.it",
+                "provider": "outlook",
+                "folders": [{"name": "Inbox", "label": "Posta in arrivo", "special": "\\Inbox", "order": 0}],
+            },
+        ),
+    ):
+        r_start = client.post(
+            "/api/oauth/outlook/start",
+            json={"email": "mario@live.it", "client_id": "cid-outlook-test", "remember": True},
+            headers=headers,
+        )
+        assert r_start.status_code == 200
+        start_data = r_start.json()
+        assert start_data["user_code"] == "ABCD-1234"
+        sid = start_data["session_id"]
+
+        r_poll1 = client.post("/api/oauth/outlook/poll", json={"session_id": sid}, headers=headers)
+        assert r_poll1.status_code == 200
+        assert r_poll1.json()["status"] == "pending"
+
+        r_poll2 = client.post("/api/oauth/outlook/poll", json={"session_id": sid}, headers=headers)
+        assert r_poll2.status_code == 200
+        data2 = r_poll2.json()
+        assert data2["status"] == "connected"
+        assert data2["email"] == "mario@live.it"
+        assert data2["provider"] == "outlook"
+
+
+def test_general_settings_microsoft_client_id_modes_and_account_colors(tmp_path: Path):
+    """Verifica impostazioni generali, segretezza DPAPI del Client ID Microsoft (mai esposto da API) e colori per account."""
+    import backend.config as cfg_mod
+
+    fake_cfg = tmp_path / ".triagemail_config.json"
+    fake_cfg.write_text(
+        json.dumps({"outlook_client_id": "std-secret-uuid-0000"}),
+        encoding="utf-8",
+    )
+    client = TestClient(app)
+    headers = {"X-CSRF-Token": SESSION_CSRF_TOKEN}
+
+    with (
+        patch.object(cfg_mod, "CONFIG_FILE", fake_cfg),
+        patch.object(cfg_mod, "sync_windows_startup", return_value=False),
+    ):
+        # 1. Migrazione automatica DPAPI: nessun Client ID deve mai apparire nelle risposte API né in chiaro su disco
+        r_get = client.get("/api/settings")
+        assert r_get.status_code == 200
+        initial = r_get.json()
+        assert "std-secret-uuid-0000" not in r_get.text
+        assert initial["settings"]["outlook_client_mode"] == "default"
+        assert initial["settings"]["has_standard_outlook_client_id"] is True
+        assert initial["settings"]["close_to_tray"] is True
+
+        r_status = client.get("/api/status")
+        assert "std-secret-uuid-0000" not in r_status.text
+
+        if sys.platform == "win32":
+            disk_text = fake_cfg.read_text(encoding="utf-8")
+            assert "std-secret-uuid-0000" not in disk_text
+            assert "dpapi:" in disk_text
+
+        # 2. Passaggio a Client ID Microsoft personalizzato + salvataggio preferenze classiche
+        custom_cid = "99999999-aaaa-bbbb-cccc-111111111111"
+        r_patch = client.patch(
+            "/api/settings",
+            json={
+                "theme": "light",
+                "density": "compact",
+                "reader_font_size": "large",
+                "page_size": 50,
+                "auto_mark_read": "after_2s",
+                "after_delete_action": "next",
+                "confirm_before_trash": False,
+                "close_to_tray": True,
+                "poll_interval_seconds": 30,
+                "outlook_client_mode": "custom",
+                "outlook_custom_client_id": custom_cid,
+            },
+            headers=headers,
+        )
+        assert r_patch.status_code == 200
+        assert custom_cid not in r_patch.text
+        patched = r_patch.json()["settings"]
+        assert patched["theme"] == "light"
+        assert patched["density"] == "compact"
+        assert patched["reader_font_size"] == "large"
+        assert patched["page_size"] == 50
+        assert patched["auto_mark_read"] == "after_2s"
+        assert patched["after_delete_action"] == "next"
+        assert patched["confirm_before_trash"] is False
+        assert patched["outlook_client_mode"] == "custom"
+        assert patched["has_custom_outlook_client_id"] is True
+        assert cfg_mod.get_outlook_client_id() == custom_cid
+
+        if sys.platform == "win32":
+            assert custom_cid not in fake_cfg.read_text(encoding="utf-8")
+
+        # 3. Ripristino della modalità Client ID standard integrato (decifrato solo in RAM)
+        r_std = client.patch(
+            "/api/settings",
+            json={"outlook_client_mode": "default"},
+            headers=headers,
+        )
+        assert r_std.status_code == 200
+        assert "std-secret-uuid-0000" not in r_std.text
+        assert cfg_mod.get_outlook_client_id() == "std-secret-uuid-0000"
+
+        # 4. Creazione di più account con colori distinti automatici e personalizzazione colore per singolo account
+        cfg_mod.upsert_account("uno@gmail.com", "aaaa bbbb cccc dddd", label="Personale")
+        cfg_mod.upsert_account("due@gmail.com", "eeee ffff gggg hhhh", label="Ufficio")
+        accs = cfg_mod.list_accounts()
+        assert len(accs) == 2
+        assert accs[0]["color"] != accs[1]["color"]
+
+        r_c1 = client.patch(
+            "/api/accounts/settings",
+            json={"email": "uno@gmail.com", "color": "#10b981", "label": "Casa"},
+            headers=headers,
+        )
+        assert r_c1.status_code == 200
+        r_c2 = client.patch(
+            "/api/accounts/settings",
+            json={"email": "due@gmail.com", "color": "#ec4899", "label": "Lavoro"},
+            headers=headers,
+        )
+        assert r_c2.status_code == 200
+
+        final_accs = {a["email"]: a for a in r_c2.json()["accounts"]}
+        assert final_accs["uno@gmail.com"]["color"] == "#10b981"
+        assert final_accs["uno@gmail.com"]["label"] == "Casa"
+        assert final_accs["due@gmail.com"]["color"] == "#ec4899"
+        assert final_accs["due@gmail.com"]["label"] == "Lavoro"
+
+
+def test_background_notifications_queue_and_cache_clear(tmp_path: Path):
+    """Verifica coda notifiche in background (/api/notifications/pending e /test) e pulizia cache locale."""
+    import backend.config as cfg_mod
+    import backend.server as srv_mod
+
+    fake_cfg = tmp_path / ".triagemail_config.json"
+    client = TestClient(app)
+    headers = {"X-CSRF-Token": SESSION_CSRF_TOKEN}
+
+    with patch.object(cfg_mod, "CONFIG_FILE", fake_cfg):
+        r_init = client.get("/api/notifications/pending?after=0")
+        assert r_init.status_code == 200
+        base_cursor = r_init.json()["cursor"]
+
+        # Notifica di test per il tray / background
+        r_test = client.post("/api/notifications/test", headers=headers)
+        assert r_test.status_code == 200
+        notif = r_test.json()["notification"]
+        assert notif["seq"] > base_cursor
+
+        r_pending = client.get(f"/api/notifications/pending?after={base_cursor}")
+        assert r_pending.status_code == 200
+        pending_data = r_pending.json()
+        assert pending_data["close_to_tray"] is True
+        assert any(item["id"] == notif["id"] for item in pending_data["notifications"])
+
+        # Verifica rilevamento nuova email nel monitor background su account salvato
+        cfg_mod.upsert_account("bg@gmail.com", "1234 5678 1234 5678", label="BG", color="#f59e0b")
+        srv_mod.bg_monitor.reset_account_baseline("bg@gmail.com")
+        settings = cfg_mod.get_app_settings()
+
+        with patch.object(
+            srv_mod,
+            "probe_saved_account_inbox",
+            side_effect=[
+                # Primo passaggio: stabilisce baseline uidnext=100 (nessuna notifica)
+                {"email": "bg@gmail.com", "messages": 10, "uidnext": 100, "unseen": 1, "preview": None},
+                # Secondo passaggio: uidnext sale a 101 -> nuova email rilevata!
+                {"email": "bg@gmail.com", "messages": 11, "uidnext": 101, "unseen": 2, "preview": None},
+                # Fetch anteprima mittente/oggetto
+                {
+                    "email": "bg@gmail.com",
+                    "messages": 11,
+                    "uidnext": 101,
+                    "unseen": 2,
+                    "preview": {"uid": "100", "sender": "Cliente VIP", "subject": "Contratto firmato"},
+                },
+            ],
+        ):
+            cursor_before = srv_mod.bg_monitor.current_seq
+            srv_mod.bg_monitor._check_once(settings)
+            assert srv_mod.bg_monitor.current_seq == cursor_before  # Nessuno spam al primo avvio!
+
+            srv_mod.bg_monitor._check_once(settings)
+            assert srv_mod.bg_monitor.current_seq == cursor_before + 1
+            _, bg_items = srv_mod.bg_monitor.get_pending(after_seq=cursor_before)
+            assert len(bg_items) == 1
+            assert "Cliente VIP" in bg_items[0]["title"]
+            assert bg_items[0]["body"] == "Contratto firmato"
+            assert bg_items[0]["account_color"] == "#f59e0b"
+
+        # Verifica endpoint /api/cache/clear
+        r_clear = client.post("/api/cache/clear", json={"target": "messages"}, headers=headers)
+        assert r_clear.status_code == 200
+        assert "cache" in r_clear.json()
+
+
+def test_first_run_setup_wizard_detection_and_steps(tmp_path: Path):
+    """Verifica il modulo di installazione guidata al primo avvio (setup_wizard.py e Avvia_TriageMail.bat)."""
+    from backend import setup_wizard as sw
+
+    bat_file = sw.BASE_DIR / "Avvia_TriageMail.bat"
+    assert bat_file.is_file()
+
+    # Nell'ambiente corrente le dipendenze risultano pronte
+    current_status = sw.inspect_environment_status()
+    assert current_status["python_ok"] is True
+    assert current_status["venv_ok"] is True
+    assert current_status["packages_ok"] is True
+
+    # Simulazione primo avvio su cartella pulita senza .venv
+    fake_venv = tmp_path / ".venv"
+    fake_stamp = fake_venv / ".triagemail_deps_ok"
+    fake_exe = tmp_path / "TriageMail.exe"
+    fake_py = fake_venv / "Scripts" / "python.exe" if sys.platform == "win32" else fake_venv / "bin" / "python"
+
+    with (
+        patch.object(sw, "VENV_DIR", fake_venv),
+        patch.object(sw, "STAMP_FILE", fake_stamp),
+        patch.object(sw, "NATIVE_EXE_PATH", fake_exe),
+        patch.object(sw, "is_webview2_runtime_installed", return_value=True),
+    ):
+        fresh_status = sw.inspect_environment_status()
+        assert fresh_status["venv_ok"] is False
+        assert fresh_status["packages_ok"] is False
+        assert fresh_status["all_ready"] is False
+
+        # In modalità non interattiva deve restituire False senza bloccare
+        assert sw.ensure_dependencies_ready(interactive=False) is False
+
+        # Simula l'esecuzione guidata passo-passo (creazione .venv + pip install + stamp)
+        logs: list[str] = []
+        states: list[tuple[str, str]] = []
+
+        def fake_run_cmd(cmd: list[str], log_cb, _cancel=None) -> int:
+            log_cb("CMD: " + " ".join(cmd))
+            if "-m" in cmd and "venv" in cmd:
+                fake_py.parent.mkdir(parents=True, exist_ok=True)
+                fake_py.write_bytes(b"FAKE_PY")
+                if sys.platform == "win32":
+                    wv_core = fake_venv / "Lib" / "site-packages" / "webview" / "lib" / "Microsoft.Web.WebView2.Core.dll"
+                    wv_core.parent.mkdir(parents=True, exist_ok=True)
+                    wv_core.write_bytes(b"FAKE_DLL")
+            return 0
+
+        with (
+            patch.object(sw, "_run_logged_command", side_effect=fake_run_cmd),
+            patch.object(sw, "check_venv_packages_installed", side_effect=[False, True]),
+            patch.object(sw, "_find_csc_compiler", return_value=None),
+        ):
+            ok = sw.run_installation_steps(
+                log_cb=logs.append,
+                step_cb=lambda k, st: states.append((k, st)),
+            )
+
+        assert ok is True
+        assert fake_stamp.is_file()
+        assert ("venv", "done") in states
+        assert ("packages", "done") in states
+        assert ("webview2", "done") in states
 
 

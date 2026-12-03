@@ -21,15 +21,41 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-import uvicorn
+from typing import Any
 
-from backend.server import (
-    APP_IDENTIFIER,
-    app,
-    mail_service,
-    set_desktop_window,
-    set_uvicorn_server,
+from backend.setup_wizard import (
+    check_venv_packages_installed,
+    ensure_dependencies_ready,
+    get_venv_python,
 )
+
+_BOOTSTRAP_MISSING_DEPS = False
+try:
+    import uvicorn
+
+    from backend.config import get_app_settings
+    from backend.server import (
+        APP_IDENTIFIER,
+        app,
+        mail_service,
+        set_desktop_window,
+        set_uvicorn_server,
+    )
+except ModuleNotFoundError:
+    _BOOTSTRAP_MISSING_DEPS = True
+    uvicorn = None  # type: ignore[assignment]
+    APP_IDENTIFIER = "triagemail"
+    app = None  # type: ignore[assignment]
+    mail_service = None  # type: ignore[assignment]
+
+    def get_app_settings() -> dict[str, Any]:
+        return {}
+
+    def set_desktop_window(_win: Any) -> None:
+        pass
+
+    def set_uvicorn_server(_srv: Any) -> None:
+        pass
 
 BASE_DIR = Path(__file__).resolve().parent
 APP_ICON_PATH = BASE_DIR / "frontend" / "app_icon.ico"
@@ -75,10 +101,13 @@ def _ensure_stdio() -> None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _is_existing_instance(port: int) -> bool:
     """Verifica che sulla porta risponda davvero un'istanza attiva di TriageMail."""
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=0.6) as resp:
+        with _LOCAL_OPENER.open(f"http://127.0.0.1:{port}/api/status", timeout=1.0) as resp:
             if resp.status != 200:
                 return False
             payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
@@ -96,7 +125,7 @@ def _focus_existing_window(port: int) -> bool:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=0.8) as resp:
+        with _LOCAL_OPENER.open(req, timeout=1.0) as resp:
             if resp.status == 200:
                 payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 return bool(payload.get("focused"))
@@ -178,6 +207,18 @@ def run_native_window(url: str, port: int, server: uvicorn.Server | None = None)
         text_select=True,
     )
     window.events.shown += lambda: _apply_win32_window_icon(window)
+
+    def _on_closing():
+        if server is not None and not server.should_exit:
+            try:
+                if get_app_settings().get("close_to_tray", False):
+                    window.hide()
+                    return False
+            except Exception:
+                pass
+        return True
+
+    window.events.closing += _on_closing
     if server is not None:
         set_desktop_window(window)
 
@@ -203,7 +244,24 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8765, help="Porta locale (default: 8765)")
     parser.add_argument("--browser", action="store_true", help="Apri nel browser invece della finestra desktop nativa")
     parser.add_argument("--no-window", "--no-browser", dest="no_window", action="store_true", help="Avvia solo il server API")
+    parser.add_argument("--minimized", action="store_true", help="Avvia ridotto in background nella System Tray")
+    parser.add_argument("--setup", action="store_true", help="Avvia l'installazione guidata delle dipendenze")
     args = parser.parse_args()
+
+    # Primo avvio o flag --setup: se le dipendenze non sono presenti nell'interprete corrente,
+    # verifica .venv o lancia l'installazione guidata grafica prima di riavviare in .venv.
+    if args.setup or _BOOTSTRAP_MISSING_DEPS:
+        if args.setup or not check_venv_packages_installed():
+            ok = ensure_dependencies_ready(force_wizard=args.setup, interactive=not args.no_window)
+            if not ok:
+                sys.exit(1)
+        if _BOOTSTRAP_MISSING_DEPS:
+            venv_py = get_venv_python(windowless=(sys.platform == "win32" and not args.no_window and not args.browser))
+            if not venv_py.is_file():
+                venv_py = get_venv_python(windowless=False)
+            fwd_args = [a for a in sys.argv[1:] if a != "--setup"]
+            subprocess.Popen([str(venv_py), str(Path(__file__).resolve()), *fwd_args], cwd=str(BASE_DIR))
+            return
 
     # Se un'istanza è già attiva sulla porta preferita, porta in primo piano la finestra nativa esistente
     if _is_existing_instance(args.port):
@@ -215,7 +273,9 @@ def main() -> None:
                 run_native_window(url=f"http://127.0.0.1:{args.port}", port=args.port, server=None)
         return
 
-    port = find_free_port(args.port)
+    # In modalità --no-window (usata da TriageMail.exe), rispetta rigorosamente la porta richiesta
+    # evitando di spostarsi silenziosamente su una porta casuale diversa da quella attesa dal launcher.
+    port = args.port if args.no_window else find_free_port(args.port)
     url = f"http://127.0.0.1:{port}"
 
     config = uvicorn.Config(
@@ -240,7 +300,10 @@ def main() -> None:
     # Su Windows, se è presente l'eseguibile nativo TriageMail.exe (che possiede l'icona PE nativa
     # nella barra delle applicazioni, evitando l'icona forzata del pacchetto MSIX Python), delega a esso
     if sys.platform == "win32" and NATIVE_EXE_PATH.is_file():
-        subprocess.Popen([str(NATIVE_EXE_PATH)], cwd=str(BASE_DIR))
+        cmd = [str(NATIVE_EXE_PATH)]
+        if args.minimized:
+            cmd.append("--minimized")
+        subprocess.Popen(cmd, cwd=str(BASE_DIR))
         return
 
     # Modalità predefinita: server Uvicorn in background thread + finestra nativa pywebview nel main thread

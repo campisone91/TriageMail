@@ -20,6 +20,7 @@ import mimetypes
 import re
 import smtplib
 import sqlite3
+import ssl
 import threading
 import time
 from dataclasses import dataclass, field
@@ -29,13 +30,38 @@ from email.message import EmailMessage, Message
 from email.utils import formatdate, getaddresses, make_msgid, parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
+
+from backend.outlook_oauth import (
+    build_xoauth2_b64,
+    build_xoauth2_string,
+    refresh_outlook_access_token,
+)
 
 IMAP_HOST = "imap.gmail.com"
 IMAP_PORT = 993
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
 MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024  # Limite allegati 25 MB
+
+PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
+    "gmail": {
+        "imap_host": "imap.gmail.com",
+        "imap_port": 993,
+        "smtp_host": "smtp.gmail.com",
+        "smtp_port": 465,
+        "smtp_security": "ssl",
+        "supports_gm_ext": True,
+    },
+    "outlook": {
+        "imap_host": "outlook.office365.com",
+        "imap_port": 993,
+        "smtp_host": "smtp-mail.outlook.com",
+        "smtp_port": 587,
+        "smtp_security": "starttls",
+        "supports_gm_ext": False,
+    },
+}
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 CACHE_DB_PATH = BASE_DIR / ".triagemail_cache.sqlite3"
@@ -46,8 +72,26 @@ SPECIAL_FOLDER_LABELS = {
     "\\Sent": ("Inviati", 2),
     "\\Drafts": ("Bozze", 3),
     "\\All": ("Tutti i messaggi", 4),
+    "\\Archive": ("Archivio", 4),
     "\\Junk": ("Spam", 5),
     "\\Trash": ("Cestino", 6),
+}
+
+_FALLBACK_FOLDER_NAMES = {
+    "sent": "\\Sent",
+    "sent items": "\\Sent",
+    "posta inviata": "\\Sent",
+    "drafts": "\\Drafts",
+    "bozze": "\\Drafts",
+    "deleted": "\\Trash",
+    "deleted items": "\\Trash",
+    "posta eliminata": "\\Trash",
+    "trash": "\\Trash",
+    "junk": "\\Junk",
+    "junk email": "\\Junk",
+    "posta indesiderata": "\\Junk",
+    "archive": "\\Archive",
+    "archivio": "\\Archive",
 }
 
 
@@ -709,16 +753,77 @@ class LocalCache:
         except Exception:
             return []
 
+    def get_stats(self) -> dict[str, Any]:
+        cached_messages = 0
+        contacts_count = 0
+        try:
+            with self._lock, self._conn() as conn:
+                r1 = conn.execute("SELECT COUNT(*) FROM message_cache").fetchone()
+                r2 = conn.execute("SELECT COUNT(*) FROM contacts").fetchone()
+                cached_messages = int(r1[0]) if r1 else 0
+                contacts_count = int(r2[0]) if r2 else 0
+        except Exception:
+            pass
+        db_size = 0
+        try:
+            if self.db_path.exists():
+                db_size = int(self.db_path.stat().st_size)
+        except Exception:
+            pass
+        return {
+            "cached_messages": cached_messages,
+            "contacts_count": contacts_count,
+            "db_size_bytes": db_size,
+        }
+
+    def clear_messages(self) -> int:
+        deleted = 0
+        try:
+            with self._lock:
+                with self._conn() as conn:
+                    cur = conn.execute("DELETE FROM message_cache")
+                    deleted = int(cur.rowcount or 0)
+                    conn.commit()
+                with self._conn() as conn:
+                    conn.execute("VACUUM")
+        except Exception:
+            pass
+        return deleted
+
+    def clear_contacts(self) -> int:
+        deleted = 0
+        try:
+            with self._lock, self._conn() as conn:
+                cur = conn.execute("DELETE FROM contacts")
+                deleted = int(cur.rowcount or 0)
+                conn.commit()
+        except Exception:
+            pass
+        return deleted
+
 
 # ==================== SERVIZIO PRINCIPALE MAIL ====================
 
 
 @dataclass
 class MailService:
-    """Client email thread-safe basato su IMAP + SMTP con connessione status separata."""
+    """Client email thread-safe basato su IMAP + SMTP (Gmail e Outlook/Live OAuth2) con connessione status separata."""
 
     email_address: str = ""
     app_password: str = ""
+    provider: str = "gmail"
+    auth_type: str = "password"
+    imap_host: str = IMAP_HOST
+    imap_port: int = IMAP_PORT
+    smtp_host: str = SMTP_HOST
+    smtp_port: int = SMTP_PORT
+    smtp_security: str = "ssl"
+    supports_gm_ext: bool = True
+    oauth_client_id: str = ""
+    oauth_access_token: str = ""
+    oauth_refresh_token: str = ""
+    oauth_expires_at: float = 0.0
+    _on_token_refreshed: Optional[Callable[[str, str], None]] = field(default=None, init=False, repr=False)
     _imap: Optional[imaplib.IMAP4_SSL] = field(default=None, init=False, repr=False)
     _status_imap: Optional[imaplib.IMAP4_SSL] = field(default=None, init=False, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
@@ -726,17 +831,75 @@ class MailService:
     _folders_cache: list[dict[str, Any]] = field(default_factory=list, init=False, repr=False)
     _trash_folder: Optional[str] = field(default=None, init=False, repr=False)
     _all_mail_folder: Optional[str] = field(default=None, init=False, repr=False)
+    _archive_folder: Optional[str] = field(default=None, init=False, repr=False)
     _spam_folder: Optional[str] = field(default=None, init=False, repr=False)
     _drafts_folder: Optional[str] = field(default=None, init=False, repr=False)
     _sent_folder: Optional[str] = field(default=None, init=False, repr=False)
     _cache: LocalCache = field(default_factory=LocalCache, init=False, repr=False)
 
     @property
-    def is_connected(self) -> bool:
-        return bool(self.email_address and self.app_password and self._imap is not None)
+    def has_credentials(self) -> bool:
+        if not self.email_address:
+            return False
+        if self.auth_type == "oauth2":
+            return bool(self.oauth_access_token or (self.oauth_client_id and self.oauth_refresh_token))
+        return bool(self.app_password)
 
-    def connect(self, email_address: str, app_password: str) -> dict[str, Any]:
-        """Effettua il login IMAP e carica le cartelle disponibili."""
+    @property
+    def is_connected(self) -> bool:
+        return bool(self.has_credentials and self._imap is not None)
+
+    def _apply_provider_preset(self, provider: str) -> None:
+        key = (provider or "gmail").strip().lower()
+        preset = PROVIDER_PRESETS.get(key, PROVIDER_PRESETS["gmail"])
+        self.provider = key if key in PROVIDER_PRESETS else "gmail"
+        self.imap_host = str(preset["imap_host"])
+        self.imap_port = int(preset["imap_port"])
+        self.smtp_host = str(preset["smtp_host"])
+        self.smtp_port = int(preset["smtp_port"])
+        self.smtp_security = str(preset["smtp_security"])
+        self.supports_gm_ext = bool(preset["supports_gm_ext"])
+
+    def _get_valid_access_token(self, force_refresh: bool = False) -> str:
+        """Restituisce un access token OAuth2 valido, rinnovandolo automaticamente se scaduto."""
+        now = time.time()
+        if not force_refresh and self.oauth_access_token and now < (self.oauth_expires_at - 60):
+            return self.oauth_access_token
+        if not self.oauth_client_id or not self.oauth_refresh_token:
+            if self.oauth_access_token and not force_refresh:
+                return self.oauth_access_token
+            raise RuntimeError("Token OAuth2 scaduto: effettua nuovamente l'accesso con Microsoft.")
+        refreshed = refresh_outlook_access_token(self.oauth_client_id, self.oauth_refresh_token)
+        self.oauth_access_token = refreshed["access_token"]
+        self.oauth_expires_at = float(refreshed["expires_at"])
+        new_rt = refreshed.get("refresh_token") or self.oauth_refresh_token
+        if new_rt and new_rt != self.oauth_refresh_token:
+            self.oauth_refresh_token = new_rt
+            if self._on_token_refreshed is not None:
+                try:
+                    self._on_token_refreshed(self.email_address, new_rt)
+                except Exception:
+                    pass
+        return self.oauth_access_token
+
+    def _authenticate_imap(self, imap: imaplib.IMAP4_SSL) -> None:
+        if self.auth_type == "oauth2":
+            token = self._get_valid_access_token(force_refresh=False)
+            try:
+                auth_bytes = build_xoauth2_string(self.email_address, token)
+                imap.authenticate("XOAUTH2", lambda _: auth_bytes)
+            except imaplib.IMAP4.error:
+                if self.oauth_client_id and self.oauth_refresh_token:
+                    token = self._get_valid_access_token(force_refresh=True)
+                    auth_bytes = build_xoauth2_string(self.email_address, token)
+                    imap.authenticate("XOAUTH2", lambda _: auth_bytes)
+                else:
+                    raise
+        else:
+            imap.login(self.email_address, self.app_password)
+
+    def connect(self, email_address: str, app_password: str, provider: str = "gmail") -> dict[str, Any]:
+        """Effettua il login IMAP con App Password (Gmail) e carica le cartelle disponibili."""
         clean_email = email_address.strip()
         clean_password = app_password.replace(" ", "").strip()
         if not clean_email or not clean_password:
@@ -744,23 +907,72 @@ class MailService:
 
         with self._lock:
             self.disconnect()
-            imap = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
+            self._apply_provider_preset(provider)
+            self.auth_type = "password"
+            self.email_address = clean_email
+            self.app_password = clean_password
+            imap = imaplib.IMAP4_SSL(self.imap_host, self.imap_port)
             try:
-                imap.login(clean_email, clean_password)
+                self._authenticate_imap(imap)
             except imaplib.IMAP4.error as exc:
                 try:
                     imap.logout()
                 except Exception:
                     pass
+                self.email_address = ""
+                self.app_password = ""
                 raise ValueError(
                     "Autenticazione fallita. Verifica l'indirizzo email e la Password per le app."
                 ) from exc
 
             self._imap = imap
-            self.email_address = clean_email
-            self.app_password = clean_password
             folders = self._refresh_folders_locked()
-            return {"email": self.email_address, "folders": folders}
+            return {"email": self.email_address, "provider": self.provider, "folders": folders}
+
+    def connect_oauth(
+        self,
+        email_address: str,
+        client_id: str,
+        access_token: str = "",
+        refresh_token: str = "",
+        expires_at: float = 0.0,
+        provider: str = "outlook",
+        on_token_refreshed: Optional[Callable[[str, str], None]] = None,
+    ) -> dict[str, Any]:
+        """Effettua il login IMAP tramite OAuth 2.0 XOAUTH2 (Outlook / Live / Hotmail personali)."""
+        clean_email = email_address.strip()
+        if not clean_email:
+            raise ValueError("Inserisci l'indirizzo email Outlook/Live.")
+        if not access_token and not (client_id and refresh_token):
+            raise ValueError("Credenziali OAuth2 mancanti. Avvia l'accesso con Microsoft.")
+
+        with self._lock:
+            self.disconnect()
+            self._apply_provider_preset(provider or "outlook")
+            self.auth_type = "oauth2"
+            self.email_address = clean_email
+            self.oauth_client_id = (client_id or "").strip()
+            self.oauth_access_token = (access_token or "").strip()
+            self.oauth_refresh_token = (refresh_token or "").strip()
+            self.oauth_expires_at = float(expires_at or 0.0)
+            self._on_token_refreshed = on_token_refreshed
+
+            imap = imaplib.IMAP4_SSL(self.imap_host, self.imap_port)
+            try:
+                self._authenticate_imap(imap)
+            except Exception as exc:
+                try:
+                    imap.logout()
+                except Exception:
+                    pass
+                self.disconnect()
+                raise ValueError(
+                    f"Accesso IMAP Outlook/Live fallito. Verifica che l'indirizzo '{clean_email}' corrisponda all'account Microsoft autorizzato ({exc})."
+                ) from exc
+
+            self._imap = imap
+            folders = self._refresh_folders_locked()
+            return {"email": self.email_address, "provider": self.provider, "folders": folders}
 
     def disconnect(self) -> None:
         """Chiude le sessioni IMAP correnti."""
@@ -780,16 +992,24 @@ class MailService:
                 self._imap = None
             self.email_address = ""
             self.app_password = ""
+            self.oauth_client_id = ""
+            self.oauth_access_token = ""
+            self.oauth_refresh_token = ""
+            self.oauth_expires_at = 0.0
+            self._on_token_refreshed = None
+            self.auth_type = "password"
+            self._apply_provider_preset("gmail")
             self._folders_cache = []
             self._trash_folder = None
             self._all_mail_folder = None
+            self._archive_folder = None
             self._spam_folder = None
             self._drafts_folder = None
             self._sent_folder = None
 
     def _ensure_connection_locked(self) -> imaplib.IMAP4_SSL:
         """Verifica che la connessione IMAP principale sia viva, altrimenti riconnette."""
-        if not self.email_address or not self.app_password:
+        if not self.has_credentials:
             raise RuntimeError("Non sei connesso a nessun account email. Effettua il login.")
         if self._imap is not None:
             try:
@@ -798,14 +1018,14 @@ class MailService:
                     return self._imap
             except Exception:
                 pass
-        imap = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
-        imap.login(self.email_address, self.app_password)
+        imap = imaplib.IMAP4_SSL(self.imap_host, self.imap_port)
+        self._authenticate_imap(imap)
         self._imap = imap
         return imap
 
     def _ensure_status_connection_locked(self) -> imaplib.IMAP4_SSL:
         """Connessione IMAP separata e leggera per STATUS/SSE senza bloccare download e lettura."""
-        if not self.email_address or not self.app_password:
+        if not self.has_credentials:
             raise RuntimeError("Non sei connesso a nessun account email. Effettua il login.")
         if self._status_imap is not None:
             try:
@@ -814,8 +1034,8 @@ class MailService:
                     return self._status_imap
             except Exception:
                 pass
-        imap = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
-        imap.login(self.email_address, self.app_password)
+        imap = imaplib.IMAP4_SSL(self.imap_host, self.imap_port)
+        self._authenticate_imap(imap)
         self._status_imap = imap
         return imap
 
@@ -828,6 +1048,7 @@ class MailService:
         folders: list[dict[str, Any]] = []
         self._trash_folder = None
         self._all_mail_folder = None
+        self._archive_folder = None
         self._spam_folder = None
         self._drafts_folder = None
         self._sent_folder = None
@@ -855,11 +1076,18 @@ class MailService:
                         label = flag_label
                         order = flag_order
                         break
+                if special_flag is None:
+                    fallback_flag = _FALLBACK_FOLDER_NAMES.get(name.strip().lower())
+                    if fallback_flag and fallback_flag in SPECIAL_FOLDER_LABELS:
+                        special_flag = fallback_flag
+                        label, order = SPECIAL_FOLDER_LABELS[fallback_flag]
 
             if special_flag == "\\Trash":
                 self._trash_folder = name
             elif special_flag == "\\All":
                 self._all_mail_folder = name
+            elif special_flag == "\\Archive":
+                self._archive_folder = name
             elif special_flag == "\\Junk":
                 self._spam_folder = name
             elif special_flag == "\\Drafts":
@@ -973,12 +1201,13 @@ class MailService:
         is_ascii = all(ord(c) < 128 for c in safe_q)
 
         if is_ascii:
-            try:
-                typ, data = imap.uid("SEARCH", None, "X-GM-RAW", f'"{safe_q}"')
-                if typ == "OK" and data and isinstance(data[0], bytes):
-                    return data[0].decode("ascii", errors="ignore").split()
-            except Exception:
-                pass
+            if self.supports_gm_ext:
+                try:
+                    typ, data = imap.uid("SEARCH", None, "X-GM-RAW", f'"{safe_q}"')
+                    if typ == "OK" and data and isinstance(data[0], bytes):
+                        return data[0].decode("ascii", errors="ignore").split()
+                except Exception:
+                    pass
             try:
                 typ, data = imap.uid("SEARCH", None, "TEXT", f'"{safe_q}"')
                 if typ == "OK" and data and isinstance(data[0], bytes):
@@ -990,17 +1219,18 @@ class MailService:
         # Ricerca UTF-8 tramite IMAP literal + CHARSET UTF-8 (supporta accenti, simboli, ecc.)
         utf8_bytes = q.encode("utf-8")
         prev_encoding = getattr(imap, "_encoding", "ascii")
-        try:
-            imap._encoding = "utf-8"
-            imap.literal = utf8_bytes
-            typ, data = imap.uid("SEARCH", "CHARSET", "UTF-8", "X-GM-RAW")
-            if typ == "OK" and data and isinstance(data[0], bytes):
-                return data[0].decode("ascii", errors="ignore").split()
-        except Exception:
-            pass
-        finally:
-            imap.literal = None
-            imap._encoding = prev_encoding
+        if self.supports_gm_ext:
+            try:
+                imap._encoding = "utf-8"
+                imap.literal = utf8_bytes
+                typ, data = imap.uid("SEARCH", "CHARSET", "UTF-8", "X-GM-RAW")
+                if typ == "OK" and data and isinstance(data[0], bytes):
+                    return data[0].decode("ascii", errors="ignore").split()
+            except Exception:
+                pass
+            finally:
+                imap.literal = None
+                imap._encoding = prev_encoding
 
         try:
             imap._encoding = "utf-8"
@@ -1031,11 +1261,13 @@ class MailService:
             return []
         imap = self._ensure_connection_locked()
         uid_set = ",".join(uids)
-        typ, fetch_data = imap.uid(
-            "FETCH",
-            uid_set,
-            "(FLAGS RFC822.SIZE X-GM-THRID BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID)])",
-        )
+        typ, fetch_data = "NO", None
+        if self.supports_gm_ext:
+            typ, fetch_data = imap.uid(
+                "FETCH",
+                uid_set,
+                "(FLAGS RFC822.SIZE X-GM-THRID BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID)])",
+            )
         if typ != "OK" or not fetch_data:
             typ, fetch_data = imap.uid(
                 "FETCH",
@@ -1209,10 +1441,12 @@ class MailService:
     def _fetch_raw_message_locked(self, folder: str, uid: str, mark_read: bool = False) -> tuple[bytes, str]:
         self._select_folder_locked(folder, readonly=not mark_read)
         imap = self._ensure_connection_locked()
-        fetch_spec = "(FLAGS X-GM-THRID RFC822)" if mark_read else "(FLAGS X-GM-THRID BODY.PEEK[])"
-        typ, data = imap.uid("FETCH", uid, fetch_spec)
+        typ, data = "NO", None
+        if self.supports_gm_ext:
+            fetch_spec = "(FLAGS X-GM-THRID RFC822)" if mark_read else "(FLAGS X-GM-THRID BODY.PEEK[])"
+            typ, data = imap.uid("FETCH", uid, fetch_spec)
         if typ != "OK" or not data or data == [None]:
-            # Fallback per server/mock senza X-GM-THRID
+            # Fallback per server/mock senza X-GM-THRID (es. Outlook/Live)
             fallback_spec = "(FLAGS RFC822)" if mark_read else "(FLAGS BODY.PEEK[])"
             typ, data = imap.uid("FETCH", uid, fallback_spec)
         if typ != "OK" or not data:
@@ -1359,7 +1593,7 @@ class MailService:
         """Restituisce tutti i messaggi completi di una conversazione (dal più vecchio al più recente)."""
         primary = self.get_message(folder=folder, uid=uid, mark_read=True, block_external_images=block_external_images)
         tid = thread_id or primary.get("thread_id") or ""
-        if not tid:
+        if not tid or not self.supports_gm_ext:
             return [primary]
 
         with self._lock:
@@ -1704,14 +1938,25 @@ class MailService:
                 elif action == "unstar":
                     imap.uid("STORE", uid_set, "-FLAGS", "(\\Flagged)")
                 elif action == "archive":
-                    if folder == self._all_mail_folder:
-                        raise ValueError("I messaggi sono già archiviati in Tutti i messaggi.")
-                    if folder in (self._trash_folder, self._spam_folder) and self._all_mail_folder:
-                        typ, _ = imap.uid("COPY", uid_set, quote_imap_mailbox(self._all_mail_folder))
+                    if self.supports_gm_ext:
+                        if folder == self._all_mail_folder:
+                            raise ValueError("I messaggi sono già archiviati in Tutti i messaggi.")
+                        if folder in (self._trash_folder, self._spam_folder) and self._all_mail_folder:
+                            typ, _ = imap.uid("COPY", uid_set, quote_imap_mailbox(self._all_mail_folder))
+                            if typ != "OK":
+                                raise RuntimeError("Impossibile ripristinare i messaggi in Tutti i messaggi.")
+                        imap.uid("STORE", uid_set, "+FLAGS", "(\\Deleted)")
+                        needs_expunge = True
+                    else:
+                        if not self._archive_folder:
+                            raise RuntimeError("Cartella Archivio non trovata su questo account.")
+                        if folder == self._archive_folder:
+                            raise ValueError("I messaggi sono già archiviati.")
+                        typ, _ = imap.uid("COPY", uid_set, quote_imap_mailbox(self._archive_folder))
                         if typ != "OK":
-                            raise RuntimeError("Impossibile ripristinare i messaggi in Tutti i messaggi.")
-                    imap.uid("STORE", uid_set, "+FLAGS", "(\\Deleted)")
-                    needs_expunge = True
+                            raise RuntimeError("Impossibile spostare i messaggi in Archivio.")
+                        imap.uid("STORE", uid_set, "+FLAGS", "(\\Deleted)")
+                        needs_expunge = True
                 elif action == "spam":
                     if not self._spam_folder:
                         raise RuntimeError("Cartella Spam non trovata.")
@@ -1967,9 +2212,9 @@ class MailService:
         forward_source: Optional[dict[str, Any]] = None,
         draft_uid: str = "",
     ) -> dict[str, Any]:
-        """Invia una nuova email, risposta o inoltro (testo + HTML) tramite Gmail SMTP."""
-        if not self.email_address or not self.app_password:
-            raise RuntimeError("Non sei connesso a Gmail.")
+        """Invia una nuova email, risposta o inoltro (testo + HTML) tramite SMTP (SSL o STARTTLS + XOAUTH2)."""
+        if not self.has_credentials:
+            raise RuntimeError("Non sei connesso a nessun account email.")
 
         msg, all_attachments = self._build_mime_message(
             to=to,
@@ -1985,9 +2230,29 @@ class MailService:
             require_recipient=True,
         )
 
-        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT) as smtp:
-            smtp.login(self.email_address, self.app_password)
-            smtp.send_message(msg)
+        if self.smtp_security == "starttls":
+            with smtplib.SMTP(self.smtp_host, self.smtp_port, timeout=30) as smtp:
+                smtp.ehlo()
+                smtp.starttls(context=ssl.create_default_context())
+                smtp.ehlo()
+                if self.auth_type == "oauth2":
+                    token = self._get_valid_access_token(force_refresh=False)
+                    code, resp = smtp.docmd("AUTH", "XOAUTH2 " + build_xoauth2_b64(self.email_address, token))
+                    if code != 235:
+                        raise smtplib.SMTPAuthenticationError(code, resp)
+                else:
+                    smtp.login(self.email_address, self.app_password)
+                smtp.send_message(msg)
+        else:
+            with smtplib.SMTP_SSL(self.smtp_host, self.smtp_port) as smtp:
+                if self.auth_type == "oauth2":
+                    token = self._get_valid_access_token(force_refresh=False)
+                    code, resp = smtp.docmd("AUTH", "XOAUTH2 " + build_xoauth2_b64(self.email_address, token))
+                    if code != 235:
+                        raise smtplib.SMTPAuthenticationError(code, resp)
+                else:
+                    smtp.login(self.email_address, self.app_password)
+                smtp.send_message(msg)
 
         # Registra i destinatari in rubrica con peso maggiore
         recipients = parse_address_header(to) + parse_address_header(cc) + parse_address_header(bcc)
@@ -2020,3 +2285,146 @@ class MailService:
         if not self.email_address:
             return []
         return self._cache.search_contacts(self.email_address, query=query, limit=limit)
+
+    def get_cache_stats(self) -> dict[str, Any]:
+        return self._cache.get_stats()
+
+    def clear_message_cache(self) -> int:
+        return self._cache.clear_messages()
+
+    def clear_contacts_cache(self) -> int:
+        return self._cache.clear_contacts()
+
+    def peek_latest_unread_summary(self, folder: str = "INBOX") -> Optional[dict[str, str]]:
+        """Legge senza marcare come letta (BODY.PEEK) mittente e oggetto dell'ultima email non letta."""
+        if not self.has_credentials:
+            return None
+        with self._status_lock:
+            try:
+                imap = self._ensure_status_connection_locked()
+                typ, _ = imap.select(quote_imap_mailbox(folder), readonly=True)
+                if typ != "OK":
+                    return None
+                typ_s, s_data = imap.uid("SEARCH", None, "UNSEEN")
+                if typ_s != "OK" or not s_data or not s_data[0]:
+                    return None
+                uids = s_data[0].decode("ascii", errors="ignore").split()
+                if not uids:
+                    return None
+                latest_uid = uids[-1]
+                typ_f, f_data = imap.uid(
+                    "FETCH",
+                    latest_uid,
+                    "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])",
+                )
+                if typ_f != "OK" or not f_data:
+                    return None
+                raw_hdr = b""
+                for item in f_data:
+                    if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes):
+                        raw_hdr = item[1]
+                        break
+                if not raw_hdr:
+                    return None
+                hdr_msg = email.message_from_bytes(raw_hdr)
+                from_list = parse_address_header(hdr_msg.get("From"))
+                sender = (
+                    (from_list[0]["name"] or from_list[0]["email"])
+                    if from_list
+                    else "Nuovo mittente"
+                )
+                subj = decode_mime_str(hdr_msg.get("Subject")) or "(Nessun oggetto)"
+                return {"uid": latest_uid, "sender": sender, "subject": subj}
+            except Exception:
+                return None
+
+
+def probe_saved_account_inbox(
+    acc: dict[str, Any],
+    fetch_preview: bool = False,
+    on_token_refreshed: Optional[Callable[[str, str], None]] = None,
+) -> Optional[dict[str, Any]]:
+    """Controlla lo stato di INBOX di un account salvato in background (senza alterare la sessione attiva)."""
+    email_addr = str(acc.get("email") or "").strip()
+    if not email_addr:
+        return None
+    provider = str(acc.get("provider") or "gmail").strip().lower()
+    preset = PROVIDER_PRESETS.get(provider, PROVIDER_PRESETS["gmail"])
+    auth_type = str(acc.get("auth_type") or ("oauth2" if provider == "outlook" else "password")).strip().lower()
+
+    imap: Optional[imaplib.IMAP4_SSL] = None
+    try:
+        imap = imaplib.IMAP4_SSL(str(preset["imap_host"]), int(preset["imap_port"]))
+        if auth_type == "oauth2":
+            cid = str(acc.get("oauth_client_id") or "").strip()
+            rt = str(acc.get("oauth_refresh_token") or "").strip()
+            if not cid or not rt:
+                return None
+            refreshed = refresh_outlook_access_token(cid, rt)
+            access_token = refreshed["access_token"]
+            new_rt = refreshed.get("refresh_token") or rt
+            if new_rt and new_rt != rt and on_token_refreshed is not None:
+                try:
+                    on_token_refreshed(email_addr, new_rt)
+                except Exception:
+                    pass
+            auth_bytes = build_xoauth2_string(email_addr, access_token)
+            imap.authenticate("XOAUTH2", lambda _: auth_bytes)
+        else:
+            pw = str(acc.get("app_password") or "").replace(" ", "").strip()
+            if not pw:
+                return None
+            imap.login(email_addr, pw)
+
+        typ, data = imap.status('"INBOX"', "(MESSAGES UIDNEXT UNSEEN)")
+        if typ != "OK" or not data or not data[0]:
+            return None
+        raw_item = data[0][0] if isinstance(data[0], tuple) else data[0]
+        text = raw_item.decode("utf-8", errors="replace")
+        messages_m = re.search(r"MESSAGES\s+(\d+)", text)
+        uidnext_m = re.search(r"UIDNEXT\s+(\d+)", text)
+        unseen_m = re.search(r"UNSEEN\s+(\d+)", text)
+        res: dict[str, Any] = {
+            "email": email_addr,
+            "messages": int(messages_m.group(1)) if messages_m else 0,
+            "uidnext": int(uidnext_m.group(1)) if uidnext_m else 0,
+            "unseen": int(unseen_m.group(1)) if unseen_m else 0,
+            "preview": None,
+        }
+
+        if fetch_preview and res["unseen"] > 0:
+            typ_sel, _ = imap.select('"INBOX"', readonly=True)
+            if typ_sel == "OK":
+                typ_s, s_data = imap.uid("SEARCH", None, "UNSEEN")
+                if typ_s == "OK" and s_data and s_data[0]:
+                    uids = s_data[0].decode("ascii", errors="ignore").split()
+                    if uids:
+                        latest_uid = uids[-1]
+                        typ_f, f_data = imap.uid(
+                            "FETCH",
+                            latest_uid,
+                            "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])",
+                        )
+                        if typ_f == "OK" and f_data:
+                            for item in f_data:
+                                if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes):
+                                    hdr_msg = email.message_from_bytes(item[1])
+                                    from_list = parse_address_header(hdr_msg.get("From"))
+                                    sender = (
+                                        (from_list[0]["name"] or from_list[0]["email"])
+                                        if from_list
+                                        else "Nuovo mittente"
+                                    )
+                                    subj = decode_mime_str(hdr_msg.get("Subject")) or "(Nessun oggetto)"
+                                    res["preview"] = {"uid": latest_uid, "sender": sender, "subject": subj}
+                                    break
+        return res
+    except Exception:
+        return None
+    finally:
+        if imap is not None:
+            try:
+                imap.logout()
+            except Exception:
+                pass
+

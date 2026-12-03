@@ -5,10 +5,59 @@ const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
 const state = {
   csrfToken: "",
+  appVersion: "2.6.0",
   email: "",
+  provider: "gmail",
+  loginProvider: "gmail",
+  addAccountProvider: "gmail",
+  loginCidMode: "default",
+  addCidMode: "default",
+  oauthFlow: null,
   downloadDir: "",
   signature: "",
   accounts: [],
+  accountColors: [
+    "#4f8cff",
+    "#8b5cf6",
+    "#ec4899",
+    "#f59e0b",
+    "#10b981",
+    "#06b6d4",
+    "#ef4444",
+    "#6366f1",
+    "#14b8a6",
+    "#f97316",
+    "#84cc16",
+    "#a855f7",
+  ],
+  settings: {
+    theme: "dark",
+    density: "default",
+    reader_font_size: "normal",
+    page_size: 30,
+    group_by_thread: true,
+    auto_mark_read: "immediately",
+    after_delete_action: "empty",
+    confirm_before_trash: true,
+    block_external_images: true,
+    notifications_enabled: true,
+    notification_sound: true,
+    notification_preview: true,
+    poll_interval_seconds: 15,
+    close_to_tray: true,
+    start_minimized: false,
+    launch_at_startup: false,
+    background_check_all_accounts: true,
+    outlook_client_mode: "default",
+    has_standard_outlook_client_id: false,
+    has_custom_outlook_client_id: false,
+    default_download_dir: "",
+  },
+  settingsEditor: {
+    activeTab: "general",
+    selectedEmail: "",
+    draftsByEmail: new Map(),
+  },
   folders: [],
   folderCounts: {},
   currentFolder: "INBOX",
@@ -23,6 +72,8 @@ const state = {
   currentMessage: null,
   threadMessages: [],
   allowImagesForKey: new Set(),
+  autoReadTimer: null,
+  shownNotificationIds: new Set(),
   composeContext: {
     mode: "new",
     inReplyTo: "",
@@ -349,24 +400,137 @@ async function showPromptDialog(opts) {
   return res.confirmed ? res.value : null;
 }
 
-function setTheme(theme) {
-  document.documentElement.setAttribute("data-theme", theme);
-  localStorage.setItem("triagemail_theme", theme);
+function resolveEffectiveTheme(pref) {
+  if (pref === "system") {
+    const prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+    return prefersLight ? "light" : "dark";
+  }
+  return pref === "light" ? "light" : "dark";
+}
+
+function setTheme(themePref) {
+  const pref = ["dark", "light", "system"].includes(themePref) ? themePref : "dark";
+  state.settings.theme = pref;
+  const effective = resolveEffectiveTheme(pref);
+  document.documentElement.setAttribute("data-theme", effective);
+  localStorage.setItem("triagemail_theme", pref);
   const wrap = $("theme-icon-wrap");
   if (wrap) {
-    wrap.innerHTML = theme === "dark" ? ICONS.sun : ICONS.moon;
+    wrap.innerHTML = effective === "dark" ? ICONS.sun : ICONS.moon;
   }
 }
 
-function toggleTheme() {
-  const current = document.documentElement.getAttribute("data-theme") || "dark";
-  setTheme(current === "dark" ? "light" : "dark");
+async function toggleTheme() {
+  const currentEffective = document.documentElement.getAttribute("data-theme") || "dark";
+  const next = currentEffective === "dark" ? "light" : "dark";
+  setTheme(next);
+  try {
+    await api("/api/settings", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ theme: next }),
+    });
+  } catch (_err) {}
+}
+
+function syncNativeHostCloseToTray(flag) {
+  if (isNativeDesktopHost()) {
+    try {
+      window.chrome.webview.postMessage(`SET_CLOSE_TO_TRAY|${Boolean(flag)}`);
+    } catch (_err) {}
+  }
+}
+
+function applyAppSettingsToState(newSettings, { reloadIfNeeded = false } = {}) {
+  if (!newSettings || typeof newSettings !== "object") return;
+  const prevPageSize = state.pageSize;
+  const prevThread = state.groupByThread;
+  const prevBlockImg = state.settings.block_external_images;
+  const prevPoll = state.settings.poll_interval_seconds;
+
+  state.settings = { ...state.settings, ...newSettings };
+
+  setTheme(state.settings.theme || "dark");
+  document.documentElement.setAttribute("data-density", state.settings.density || "default");
+  document.documentElement.setAttribute("data-reader-font", state.settings.reader_font_size || "normal");
+
+  state.pageSize = Number(state.settings.page_size) || 30;
+  state.groupByThread = Boolean(state.settings.group_by_thread);
+  localStorage.setItem("triagemail_group_threads", String(state.groupByThread));
+  updateThreadToggleButton();
+
+  state.notificationsEnabled = Boolean(state.settings.notifications_enabled);
+  localStorage.setItem("triagemail_notif", String(state.notificationsEnabled));
+  updateNotificationsButton();
+  syncNativeHostCloseToTray(state.settings.close_to_tray);
+  syncOutlookClientIdInputs();
+
+  if (reloadIfNeeded && state.email) {
+    if (prevPageSize !== state.pageSize || prevThread !== state.groupByThread) {
+      state.page = 1;
+      loadMessages();
+    }
+    if (prevBlockImg !== state.settings.block_external_images && state.currentMessage) {
+      openMessage(state.currentMessage.uid, state.currentMessage.folder, state.currentMessage.thread_id);
+    } else if (state.currentMessage) {
+      renderMessageReader(state.currentMessage);
+    }
+    if (prevPoll !== state.settings.poll_interval_seconds) {
+      startRealtimeUpdates(state.currentFolder);
+    }
+  }
+}
+
+function playNotificationChime() {
+  if (!state.settings.notification_sound) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const notes = [587.33, 880]; // D5 -> A5
+    notes.forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now + i * 0.11);
+      gain.gain.setValueAtTime(0.0001, now + i * 0.11);
+      gain.gain.exponentialRampToValueAtTime(0.075, now + i * 0.11 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.11 + 0.24);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + i * 0.11);
+      osc.stop(now + i * 0.11 + 0.25);
+    });
+    setTimeout(() => ctx.close().catch(() => {}), 700);
+  } catch (_err) {}
 }
 
 /* ==================== DESKTOP NOTIFICATIONS (WINDOWS NATIVE) ==================== */
 
 function isNativeDesktopHost() {
   return Boolean(window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function");
+}
+
+function initNativeHostBridge() {
+  if (!isNativeDesktopHost()) return;
+  window.chrome.webview.addEventListener("message", (ev) => {
+    const msg = typeof ev.data === "string" ? ev.data : "";
+    if (!msg) return;
+    if (msg === "OPEN_SETTINGS") {
+      openSettingsModal("general");
+    } else if (msg === "REFRESH_MAIL") {
+      if (state.email) {
+        loadMessages();
+        refreshFolderCounts();
+      }
+    } else if (msg.startsWith("SWITCH_ACCOUNT|")) {
+      const targetEmail = msg.slice("SWITCH_ACCOUNT|".length).trim();
+      if (targetEmail && targetEmail.toLowerCase() !== (state.email || "").toLowerCase()) {
+        switchAccount(targetEmail);
+      }
+    }
+  });
 }
 
 function updateNotificationsButton() {
@@ -382,61 +546,96 @@ function updateNotificationsButton() {
 }
 
 async function toggleDesktopNotifications() {
-  if (isNativeDesktopHost()) {
-    state.notificationsEnabled = !state.notificationsEnabled;
-    localStorage.setItem("triagemail_notif", String(state.notificationsEnabled));
-    updateNotificationsButton();
-    showToast(
-      state.notificationsEnabled
-        ? "Notifiche desktop di Windows attivate"
-        : "Notifiche desktop disattivate",
-      state.notificationsEnabled ? "success" : "info"
-    );
-    if (state.notificationsEnabled) {
-      fireDesktopNotification("TriageMail", "Notifiche attive! Riceverai un avviso all'arrivo di nuove email.");
-    }
-    return;
-  }
-
-  if (!("Notification" in window)) {
-    showToast("Notifiche di sistema non disponibili in questo ambiente.", "error");
-    return;
-  }
-  if (Notification.permission === "default") {
-    const perm = await Notification.requestPermission();
-    if (perm !== "granted") {
-      showToast("Permesso notifiche non concesso.", "error");
+  let nextVal = !state.notificationsEnabled;
+  if (!isNativeDesktopHost()) {
+    if (!("Notification" in window)) {
+      showToast("Notifiche di sistema non disponibili in questo ambiente.", "error");
       return;
     }
-    state.notificationsEnabled = true;
-  } else if (Notification.permission === "denied") {
-    showToast("Le notifiche risultano disabilitate nelle impostazioni di sistema.", "error");
-    return;
-  } else {
-    state.notificationsEnabled = !state.notificationsEnabled;
+    if (Notification.permission === "default") {
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") {
+        showToast("Permesso notifiche non concesso.", "error");
+        return;
+      }
+      nextVal = true;
+    } else if (Notification.permission === "denied") {
+      showToast("Le notifiche risultano disabilitate nelle impostazioni di sistema.", "error");
+      return;
+    }
   }
-  localStorage.setItem("triagemail_notif", String(state.notificationsEnabled));
+
+  state.notificationsEnabled = nextVal;
+  state.settings.notifications_enabled = nextVal;
+  localStorage.setItem("triagemail_notif", String(nextVal));
   updateNotificationsButton();
+  try {
+    await api("/api/settings", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ notifications_enabled: nextVal }),
+    });
+  } catch (_err) {}
+
   showToast(
-    state.notificationsEnabled ? "Notifiche desktop attivate" : "Notifiche desktop disattivate",
-    "info"
+    nextVal ? "Notifiche desktop attivate" : "Notifiche desktop disattivate",
+    nextVal ? "success" : "info"
   );
+  if (nextVal) {
+    fireDesktopNotification("TriageMail", "Notifiche attive! Riceverai avvisi anche con l'app chiusa in background.");
+  }
 }
 
-function fireDesktopNotification(title, body) {
+function fireDesktopNotification(title, body, notifId = "", accountEmail = "") {
   if (!state.notificationsEnabled) return;
+  const safeTitle = String(title || "TriageMail").replace(/\|/g, "·");
+  const safeBody = String(body || "").replace(/\|/g, "·");
   if (isNativeDesktopHost()) {
     try {
-      window.chrome.webview.postMessage(`NOTIFY|${title}|${body}`);
+      if (notifId) {
+        window.chrome.webview.postMessage(`NOTIFYID|${notifId}|${accountEmail || ""}|${safeTitle}|${safeBody}`);
+      } else {
+        window.chrome.webview.postMessage(`NOTIFY|${safeTitle}|${safeBody}`);
+      }
       return;
     } catch (_err) {}
   }
   if ("Notification" in window && Notification.permission === "granted") {
     try {
-      const n = new Notification(title, { body });
-      n.onclick = () => window.focus();
+      const n = new Notification(safeTitle, { body: safeBody });
+      n.onclick = () => {
+        window.focus();
+        if (accountEmail && accountEmail.toLowerCase() !== (state.email || "").toLowerCase()) {
+          switchAccount(accountEmail);
+        }
+      };
     } catch (_err) {}
   }
+}
+
+function handleIncomingMailNotification(notif) {
+  if (!notif || !notif.id) return;
+  if (state.shownNotificationIds.has(notif.id)) return;
+  state.shownNotificationIds.add(notif.id);
+  if (state.shownNotificationIds.size > 200) {
+    const first = state.shownNotificationIds.values().next().value;
+    state.shownNotificationIds.delete(first);
+  }
+
+  if (!state.notificationsEnabled && !notif.is_test) return;
+
+  playNotificationChime();
+  const isOtherAccount =
+    notif.email && state.email && notif.email.toLowerCase() !== state.email.toLowerCase();
+  const toastAction = isOtherAccount
+    ? {
+        label: `Apri ${notif.account_label || notif.email}`,
+        onClick: () => switchAccount(notif.email),
+      }
+    : null;
+
+  showToast(`${notif.title}: ${notif.body}`, "success", toastAction);
+  fireDesktopNotification(notif.title, notif.body, notif.id, notif.email || "");
 }
 
 /* ==================== RESIZABLE PANES ==================== */
@@ -491,30 +690,100 @@ function initResizablePanes() {
 
 /* ==================== AUTH & MULTI-ACCOUNT ==================== */
 
+function pickNextUnusedColor() {
+  const used = new Set((state.accounts || []).map((a) => String(a.color || "").toLowerCase()));
+  for (const c of state.accountColors) {
+    if (!used.has(c.toLowerCase())) return c;
+  }
+  return state.accountColors[0] || "#4f8cff";
+}
+
+function syncOutlookClientIdInputs() {
+  const hasCustom = Boolean(state.settings.has_custom_outlook_client_id);
+  const placeholderText = hasCustom
+    ? "•••••••••••••••••••••••• (già salvato e cifrato)"
+    : "Inserisci Client ID personalizzato...";
+
+  for (const id of ["login-outlook-client-id", "add-acc-outlook-client-id", "cfg-custom-cid-input"]) {
+    const inp = $(id);
+    if (inp) {
+      inp.value = "";
+      inp.placeholder = placeholderText;
+    }
+  }
+
+  const mode = state.settings.outlook_client_mode === "custom" ? "custom" : "default";
+  setCidModeUI("login", mode);
+  setCidModeUI("add", mode);
+}
+
+function setCidModeUI(context, mode) {
+  const cleanMode = mode === "custom" ? "custom" : "default";
+  const hasSavedCustom = Boolean(state.settings.has_custom_outlook_client_id);
+  if (context === "login") {
+    state.loginCidMode = cleanMode;
+    document.querySelectorAll("[data-login-cid-mode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.loginCidMode === cleanMode);
+    });
+    $("login-cid-default-hint")?.classList.toggle("hidden", cleanMode === "custom");
+    const inp = $("login-outlook-client-id");
+    if (inp) {
+      inp.classList.toggle("hidden", cleanMode !== "custom");
+      inp.required = state.loginProvider === "outlook" && cleanMode === "custom" && !hasSavedCustom;
+    }
+  } else {
+    state.addCidMode = cleanMode;
+    document.querySelectorAll("[data-add-cid-mode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.addCidMode === cleanMode);
+    });
+    $("add-acc-cid-default-hint")?.classList.toggle("hidden", cleanMode === "custom");
+    const inp = $("add-acc-outlook-client-id");
+    if (inp) {
+      inp.classList.toggle("hidden", cleanMode !== "custom");
+      inp.required = state.addAccountProvider === "outlook" && cleanMode === "custom" && !hasSavedCustom;
+    }
+  }
+}
+
 async function initApp() {
   setTheme(localStorage.getItem("triagemail_theme") || localStorage.getItem("gmail_desktop_theme") || "dark");
   initResizablePanes();
+  initNativeHostBridge();
 
-  const savedThreadPref = localStorage.getItem("triagemail_group_threads") ?? localStorage.getItem("gmail_group_threads");
-  state.groupByThread = savedThreadPref === null ? true : savedThreadPref === "true";
-  updateThreadToggleButton();
-
-  state.notificationsEnabled = (localStorage.getItem("triagemail_notif") ?? localStorage.getItem("gmail_desktop_notif")) === "true";
-  updateNotificationsButton();
+  if (window.matchMedia) {
+    window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
+      if (state.settings.theme === "system") {
+        setTheme("system");
+      }
+    });
+  }
 
   try {
     const status = await api("/api/status");
     state.csrfToken = status.csrf_token || "";
+    state.appVersion = status.version || state.appVersion;
+    state.provider = status.provider || "gmail";
     state.downloadDir = status.download_dir || "";
     state.signature = status.signature || "";
     state.accounts = status.accounts || [];
+    if (Array.isArray(status.account_colors) && status.account_colors.length) {
+      state.accountColors = status.account_colors;
+    }
+    if (status.settings) {
+      applyAppSettingsToState(status.settings, { reloadIfNeeded: false });
+    }
+
     $("login-download-dir").value = state.downloadDir;
     $("add-acc-download-dir").value = state.downloadDir;
+    if ($("login-color-picker")) $("login-color-picker").value = pickNextUnusedColor();
+    syncOutlookClientIdInputs();
 
     renderQuickLoginAccounts();
 
     if (status.saved_email) {
       $("login-email").value = status.saved_email;
+      const detected = detectProviderFromEmail(status.saved_email);
+      if (detected) setLoginProvider(detected);
     }
 
     if (status.connected) {
@@ -604,9 +873,12 @@ function renderAccountSwitcher() {
       color: avatarColor(state.email),
     };
 
+  const activeColor = safeColor(active.color, active.email);
+  document.documentElement.style.setProperty("--active-acc-color", activeColor);
+
   const av = $("active-account-avatar");
   av.textContent = (active.label || active.email || "?")[0].toUpperCase();
-  av.style.background = safeColor(active.color, active.email);
+  av.style.background = activeColor;
   $("active-account-label").textContent = active.label || active.email;
   $("active-account-email").textContent = active.email;
 
@@ -730,15 +1002,234 @@ async function deleteSavedAccount(email) {
   }
 }
 
-/* ==================== ACCOUNT SETTINGS & SIGNATURE ==================== */
+/* ==================== GENERAL & ACCOUNT SETTINGS PANEL ==================== */
 
-function openSettingsModal() {
+function switchSettingsTab(tabName) {
+  const nextTab = ["general", "mail", "notifications", "accounts", "microsoft"].includes(tabName)
+    ? tabName
+    : "general";
+  state.settingsEditor.activeTab = nextTab;
+
+  document.querySelectorAll("[data-settings-tab]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.settingsTab === nextTab);
+  });
+  document.querySelectorAll("[data-settings-pane]").forEach((pane) => {
+    const match = pane.dataset.settingsPane === nextTab;
+    pane.classList.toggle("hidden", !match);
+    pane.classList.toggle("active", match);
+  });
+}
+
+function syncMicrosoftSettingsRadioCards() {
+  const isCustom = $("cfg-cid-mode-custom")?.checked;
+  $("card-cid-default")?.classList.toggle("selected", !isCustom);
+  $("card-cid-custom")?.classList.toggle("selected", Boolean(isCustom));
+  $("cfg-custom-cid-wrap")?.classList.toggle("hidden", !isCustom);
+}
+
+function flushCurrentAccountEditorDraft() {
+  const selEmail = state.settingsEditor.selectedEmail;
+  if (!selEmail) return;
+  const draft = state.settingsEditor.draftsByEmail.get(selEmail.toLowerCase());
+  if (!draft) return;
+  draft.label = $("settings-label").value.trim() || draft.email.split("@")[0];
+  draft.download_dir = $("settings-download-dir").value.trim() || state.downloadDir;
+  draft.signature = $("settings-signature").value;
+}
+
+function renderSettingsAccountSwatches(currentColor) {
+  const box = $("settings-color-swatches");
+  if (!box) return;
+  box.innerHTML = "";
+  const normCurrent = String(currentColor || "").toLowerCase();
+
+  for (const hex of state.accountColors) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `color-swatch-btn ${hex.toLowerCase() === normCurrent ? "active" : ""}`;
+    btn.style.background = hex;
+    btn.title = hex;
+    btn.onclick = () => selectAccountEditorColor(hex);
+    box.appendChild(btn);
+  }
+  if ($("settings-custom-color") && HEX_COLOR_RE.test(normCurrent)) {
+    $("settings-custom-color").value = normCurrent;
+  }
+}
+
+function selectAccountEditorColor(hexColor) {
+  const clean = safeColor(hexColor, state.settingsEditor.selectedEmail);
+  const selEmail = state.settingsEditor.selectedEmail;
+  if (!selEmail) return;
+  const draft = state.settingsEditor.draftsByEmail.get(selEmail.toLowerCase());
+  if (!draft) return;
+  draft.color = clean;
+  $("settings-acc-avatar-preview").style.background = clean;
+  renderSettingsAccountSwatches(clean);
+  renderSettingsAccountPills();
+}
+
+function selectSettingsAccountForEdit(email) {
+  flushCurrentAccountEditorDraft();
+  const draft = state.settingsEditor.draftsByEmail.get(String(email || "").toLowerCase());
+  if (!draft) return;
+  state.settingsEditor.selectedEmail = draft.email;
+
+  $("settings-acc-avatar-preview").textContent = (draft.label || draft.email || "?")[0].toUpperCase();
+  $("settings-acc-avatar-preview").style.background = draft.color;
+  $("settings-acc-email-display").textContent = draft.email;
+  $("settings-acc-provider-badge").textContent =
+    draft.provider === "outlook" ? "Microsoft Outlook / Live (OAuth2)" : "Google Gmail (App Password)";
+
+  $("settings-label").value = draft.label || "";
+  $("settings-download-dir").value = draft.download_dir || state.downloadDir || "";
+  $("settings-signature").value = draft.signature || "";
+  renderSettingsAccountSwatches(draft.color);
+  renderSettingsAccountPills();
+}
+
+function renderSettingsAccountPills() {
+  const pillsBox = $("settings-accounts-pills");
+  const emptyBox = $("settings-accounts-empty");
+  const editorBox = $("settings-account-editor");
+  if (!pillsBox) return;
+
+  pillsBox.innerHTML = "";
+  const drafts = Array.from(state.settingsEditor.draftsByEmail.values());
+  if (!drafts.length) {
+    emptyBox.classList.remove("hidden");
+    editorBox.classList.add("hidden");
+    return;
+  }
+
+  emptyBox.classList.add("hidden");
+  editorBox.classList.remove("hidden");
+
+  for (const d of drafts) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isSel = d.email.toLowerCase() === (state.settingsEditor.selectedEmail || "").toLowerCase();
+    btn.className = `settings-acc-pill ${isSel ? "active" : ""}`;
+
+    const dot = document.createElement("span");
+    dot.className = "settings-acc-pill-dot";
+    dot.style.background = d.color;
+
+    const txt = document.createElement("span");
+    txt.textContent = d.label ? `${d.label} (${d.email})` : d.email;
+
+    btn.appendChild(dot);
+    btn.appendChild(txt);
+    btn.onclick = () => selectSettingsAccountForEdit(d.email);
+    pillsBox.appendChild(btn);
+  }
+}
+
+function updateCacheStatsDisplay(cache) {
+  if (!cache) return;
+  $("cfg-cache-stats-title").textContent = `Cache SQLite locale (${formatBytes(cache.db_size_bytes || 0)})`;
+  $("cfg-cache-stats-sub").textContent = `${cache.cached_messages || 0} email salvate in cache veloce · ${cache.contacts_count || 0} contatti appresi in rubrica`;
+}
+
+async function openSettingsModal(initialTab = "general") {
+  const tab = typeof initialTab === "string" ? initialTab : "general";
   closeAccountMenu();
-  const active = state.accounts.find((a) => a.email.toLowerCase() === state.email.toLowerCase());
-  $("settings-label").value = active?.label || state.email.split("@")[0] || "";
-  $("settings-download-dir").value = state.downloadDir || "";
-  $("settings-signature").value = state.signature || "";
   $("settings-error").classList.add("hidden");
+  switchSettingsTab(tab);
+
+  try {
+    const data = await api("/api/settings");
+    if (data.version) state.appVersion = data.version;
+    if (Array.isArray(data.account_colors) && data.account_colors.length) {
+      state.accountColors = data.account_colors;
+    }
+    if (data.settings) {
+      applyAppSettingsToState(data.settings, { reloadIfNeeded: false });
+    }
+    if (Array.isArray(data.accounts)) {
+      state.accounts = data.accounts;
+    }
+    if (data.cache) {
+      updateCacheStatsDisplay(data.cache);
+    }
+  } catch (_err) {}
+
+  const s = state.settings;
+  $("cfg-theme").value = s.theme || "dark";
+  $("cfg-density").value = s.density || "default";
+  $("cfg-reader-font-size").value = s.reader_font_size || "normal";
+  $("cfg-page-size").value = String(s.page_size || 30);
+  $("cfg-launch-at-startup").checked = Boolean(s.launch_at_startup);
+  $("cfg-start-minimized").checked = Boolean(s.start_minimized);
+
+  $("cfg-group-by-thread").checked = Boolean(s.group_by_thread);
+  $("cfg-auto-mark-read").value = s.auto_mark_read || "immediately";
+  $("cfg-after-delete-action").value = s.after_delete_action || "empty";
+  $("cfg-confirm-before-trash").checked = Boolean(s.confirm_before_trash);
+  $("cfg-block-external-images").checked = Boolean(s.block_external_images);
+  $("cfg-default-download-dir").value = s.default_download_dir || state.downloadDir || "";
+
+  $("cfg-close-to-tray").checked = Boolean(s.close_to_tray);
+  $("cfg-notifications-enabled").checked = Boolean(s.notifications_enabled);
+  $("cfg-bg-all-accounts").checked = Boolean(s.background_check_all_accounts);
+  $("cfg-notification-preview").checked = Boolean(s.notification_preview);
+  $("cfg-notification-sound").checked = Boolean(s.notification_sound);
+  $("cfg-poll-interval").value = String(s.poll_interval_seconds || 15);
+
+  const isCustomCid = s.outlook_client_mode === "custom";
+  $("cfg-cid-mode-default").checked = !isCustomCid;
+  $("cfg-cid-mode-custom").checked = isCustomCid;
+  $("cfg-custom-cid-input").value = "";
+  $("cfg-custom-cid-input").placeholder = s.has_custom_outlook_client_id
+    ? "•••••••••••••••••••••••• (già salvato e cifrato — scrivi per sostituire)"
+    : "Inserisci Client ID Microsoft personalizzato...";
+  if ($("cfg-std-cid-status")) {
+    $("cfg-std-cid-status").textContent = s.has_standard_outlook_client_id
+      ? "Nascosto · Cifrato DPAPI"
+      : "Non ancora registrato su questo PC";
+  }
+  syncMicrosoftSettingsRadioCards();
+
+  $("settings-version-label").textContent = `TriageMail v${state.appVersion} · Cifratura locale DPAPI`;
+
+  const draftsMap = new Map();
+  const sourceList = state.accounts.length
+    ? state.accounts
+    : state.email
+      ? [
+          {
+            email: state.email,
+            provider: state.provider,
+            label: state.email.split("@")[0],
+            color: avatarColor(state.email),
+            download_dir: state.downloadDir,
+            signature: state.signature,
+          },
+        ]
+      : [];
+
+  for (const acc of sourceList) {
+    draftsMap.set(acc.email.toLowerCase(), {
+      email: acc.email,
+      provider: acc.provider || "gmail",
+      label: acc.label || acc.email.split("@")[0],
+      color: safeColor(acc.color, acc.email),
+      download_dir: acc.download_dir || state.downloadDir || "",
+      signature: acc.signature || "",
+    });
+  }
+  state.settingsEditor.draftsByEmail = draftsMap;
+  state.settingsEditor.selectedEmail = "";
+
+  const preferredEmail =
+    (state.email && draftsMap.has(state.email.toLowerCase()) ? state.email : null) ||
+    (sourceList[0]?.email ?? "");
+  if (preferredEmail) {
+    selectSettingsAccountForEdit(preferredEmail);
+  } else {
+    renderSettingsAccountPills();
+  }
+
   $("settings-modal").classList.remove("hidden");
 }
 
@@ -748,27 +1239,88 @@ function closeSettingsModal() {
 
 async function handleSettingsSubmit(e) {
   e.preventDefault();
+  flushCurrentAccountEditorDraft();
+
   const errBox = $("settings-error");
   errBox.classList.add("hidden");
   const btn = $("settings-submit");
   btn.disabled = true;
 
+  const cidMode = $("cfg-cid-mode-custom").checked ? "custom" : "default";
+  const customCid = $("cfg-custom-cid-input").value.trim();
+  if (cidMode === "custom" && !customCid && !state.settings.has_custom_outlook_client_id) {
+    switchSettingsTab("microsoft");
+    errBox.textContent = "Inserisci il tuo Client ID Microsoft personalizzato oppure seleziona il Client ID standard integrato.";
+    errBox.classList.remove("hidden");
+    btn.disabled = false;
+    return;
+  }
+
   try {
-    const res = await api("/api/accounts/settings", {
+    const settingsPayload = {
+      theme: $("cfg-theme").value,
+      density: $("cfg-density").value,
+      reader_font_size: $("cfg-reader-font-size").value,
+      page_size: Number($("cfg-page-size").value) || 30,
+      launch_at_startup: $("cfg-launch-at-startup").checked,
+      start_minimized: $("cfg-start-minimized").checked,
+      group_by_thread: $("cfg-group-by-thread").checked,
+      auto_mark_read: $("cfg-auto-mark-read").value,
+      after_delete_action: $("cfg-after-delete-action").value,
+      confirm_before_trash: $("cfg-confirm-before-trash").checked,
+      block_external_images: $("cfg-block-external-images").checked,
+      default_download_dir: $("cfg-default-download-dir").value.trim(),
+      close_to_tray: $("cfg-close-to-tray").checked,
+      notifications_enabled: $("cfg-notifications-enabled").checked,
+      background_check_all_accounts: $("cfg-bg-all-accounts").checked,
+      notification_preview: $("cfg-notification-preview").checked,
+      notification_sound: $("cfg-notification-sound").checked,
+      poll_interval_seconds: Number($("cfg-poll-interval").value) || 15,
+      outlook_client_mode: cidMode,
+      outlook_custom_client_id: customCid,
+    };
+
+    const savedApp = await api("/api/settings", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        label: $("settings-label").value.trim(),
-        download_dir: $("settings-download-dir").value.trim(),
-        signature: $("settings-signature").value,
-      }),
+      body: JSON.stringify(settingsPayload),
     });
-    state.downloadDir = res.download_dir || state.downloadDir;
-    state.signature = res.signature || "";
-    if (res.accounts) state.accounts = res.accounts;
-    renderAccountSwitcher();
+
+    let latestAccounts = savedApp.accounts || state.accounts;
+    for (const draft of state.settingsEditor.draftsByEmail.values()) {
+      const canSaveAcc =
+        state.accounts.some((a) => a.email.toLowerCase() === draft.email.toLowerCase()) ||
+        (state.email && state.email.toLowerCase() === draft.email.toLowerCase());
+      if (!canSaveAcc) continue;
+
+      const accRes = await api("/api/accounts/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: draft.email,
+          label: draft.label,
+          color: draft.color,
+          download_dir: draft.download_dir,
+          signature: draft.signature,
+        }),
+      });
+      if (accRes.accounts) latestAccounts = accRes.accounts;
+      if (state.email && draft.email.toLowerCase() === state.email.toLowerCase()) {
+        state.downloadDir = accRes.download_dir || draft.download_dir;
+        state.signature = accRes.signature ?? draft.signature;
+      }
+    }
+
+    state.accounts = latestAccounts;
+    applyAppSettingsToState(savedApp.settings, { reloadIfNeeded: true });
+    if (state.email) {
+      renderAccountSwitcher();
+    } else {
+      renderQuickLoginAccounts();
+    }
+
     closeSettingsModal();
-    showToast("Impostazioni e firma salvate!", "success");
+    showToast("Impostazioni salvate con successo!", "success");
   } catch (err) {
     errBox.textContent = err.message;
     errBox.classList.remove("hidden");
@@ -777,25 +1329,273 @@ async function handleSettingsSubmit(e) {
   }
 }
 
+async function handleClearLocalCache(target) {
+  const isContacts = target === "contacts";
+  const ok = await showConfirmDialog({
+    title: isContacts ? "Azzera suggerimenti contatti" : "Svuota cache email locale",
+    message: isContacts
+      ? "Vuoi cancellare i suggerimenti di autocompletamento appresi localmente? Le tue email sui server IMAP non verranno toccate."
+      : "Vuoi svuotare la cache locale di apertura rapida? Le email sul tuo account rimarranno intatte e verranno ricaricate al bisogno.",
+    variant: isContacts ? "warning" : "primary",
+    icon: "warning",
+    confirmLabel: isContacts ? "Azzera contatti" : "Svuota cache",
+    cancelLabel: "Annulla",
+  });
+  if (!ok) return;
+  try {
+    const res = await api("/api/cache/clear", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target }),
+    });
+    if (res.cache) updateCacheStatsDisplay(res.cache);
+    showToast(
+      isContacts ? "Rubrica suggerimenti contatti azzerata" : "Cache locale messaggi svuotata",
+      "success"
+    );
+  } catch (err) {
+    showToast(`Errore pulizia cache: ${err.message}`, "error");
+  }
+}
+
+async function handleSendTestNotification() {
+  try {
+    const res = await api("/api/notifications/test", { method: "POST" });
+    if (res.notification) {
+      const prevEnabled = state.notificationsEnabled;
+      state.notificationsEnabled = true;
+      handleIncomingMailNotification(res.notification);
+      state.notificationsEnabled = prevEnabled;
+    }
+  } catch (err) {
+    showToast(`Impossibile inviare notifica di prova: ${err.message}`, "error");
+  }
+}
+
 /* ==================== ADD ACCOUNT & LOGIN / LOGOUT / SHUTDOWN ==================== */
+
+function detectProviderFromEmail(email) {
+  const clean = String(email || "").trim().toLowerCase();
+  const atIdx = clean.lastIndexOf("@");
+  if (atIdx < 0) return null;
+  const domain = clean.slice(atIdx + 1);
+  if (
+    domain === "msn.com" ||
+    domain.startsWith("outlook.") ||
+    domain.startsWith("live.") ||
+    domain.startsWith("hotmail.")
+  ) {
+    return "outlook";
+  }
+  if (domain === "gmail.com" || domain === "googlemail.com") {
+    return "gmail";
+  }
+  return null;
+}
+
+function setLoginProvider(provider) {
+  const next = provider === "outlook" ? "outlook" : "gmail";
+  state.loginProvider = next;
+  document.querySelectorAll("[data-login-provider]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.loginProvider === next);
+  });
+  const isOutlook = next === "outlook";
+  $("login-password-group").classList.toggle("hidden", isOutlook);
+  $("login-password").required = !isOutlook;
+  $("login-outlook-group").classList.toggle("hidden", !isOutlook);
+  $("login-outlook-client-id").required =
+    isOutlook && state.loginCidMode === "custom" && !state.settings.has_custom_outlook_client_id;
+  $("login-help-gmail").classList.toggle("hidden", isOutlook);
+  $("login-help-outlook").classList.toggle("hidden", !isOutlook);
+  $("login-email").placeholder = isOutlook ? "nome@outlook.com / @live.it" : "nome@gmail.com";
+  if (!state.oauthFlow || state.oauthFlow.context !== "login") {
+    $("login-submit").textContent = isOutlook ? "Accedi con Microsoft (OAuth2)" : "Accedi";
+  }
+}
+
+function setAddAccountProvider(provider) {
+  const next = provider === "outlook" ? "outlook" : "gmail";
+  state.addAccountProvider = next;
+  document.querySelectorAll("[data-add-provider]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.addProvider === next);
+  });
+  const isOutlook = next === "outlook";
+  $("add-acc-password-group").classList.toggle("hidden", isOutlook);
+  $("add-acc-password").required = !isOutlook;
+  $("add-acc-outlook-group").classList.toggle("hidden", !isOutlook);
+  $("add-acc-outlook-client-id").required =
+    isOutlook && state.addCidMode === "custom" && !state.settings.has_custom_outlook_client_id;
+  $("add-acc-email").placeholder = isOutlook ? "nome@outlook.com / @live.it" : "altro.account@gmail.com";
+  if (!state.oauthFlow || state.oauthFlow.context !== "add") {
+    $("add-acc-submit").textContent = isOutlook ? "Autorizza con Microsoft" : "Salva e accedi";
+  }
+}
+
+function cancelOutlookOAuthFlow() {
+  if (state.oauthFlow && state.oauthFlow.timer) {
+    clearTimeout(state.oauthFlow.timer);
+  }
+  state.oauthFlow = null;
+  if ($("login-oauth-box")) $("login-oauth-box").classList.add("hidden");
+  if ($("add-acc-oauth-box")) $("add-acc-oauth-box").classList.add("hidden");
+  if ($("login-submit")) {
+    $("login-submit").disabled = false;
+    $("login-submit").textContent = state.loginProvider === "outlook" ? "Accedi con Microsoft (OAuth2)" : "Accedi";
+  }
+  if ($("add-acc-submit")) {
+    $("add-acc-submit").disabled = false;
+    $("add-acc-submit").textContent = state.addAccountProvider === "outlook" ? "Autorizza con Microsoft" : "Salva e accedi";
+  }
+}
+
+async function openOutlookVerificationPage(context) {
+  if (!state.oauthFlow || state.oauthFlow.context !== context) return;
+  const { userCode, verificationUri } = state.oauthFlow;
+  try {
+    if (navigator.clipboard && userCode) {
+      await navigator.clipboard.writeText(userCode);
+      showToast(`Codice ${userCode} copiato negli appunti!`, "success");
+    }
+  } catch (_e) {
+    // Ignora se clipboard non disponibile
+  }
+  window.open(verificationUri || "https://microsoft.com/devicelogin", "_blank", "noopener,noreferrer");
+}
+
+async function startOutlookOAuthFlow(context) {
+  const isAdd = context === "add";
+  const prefix = isAdd ? "add-acc" : "login";
+  const errBox = $(isAdd ? "add-acc-error" : "login-error");
+  const submitBtn = $(isAdd ? "add-acc-submit" : "login-submit");
+  const oauthBox = $(`${prefix}-oauth-box`);
+  const codeEl = $(`${prefix}-oauth-code`);
+  const statusEl = $(`${prefix}-oauth-status`);
+
+  errBox.classList.add("hidden");
+  cancelOutlookOAuthFlow();
+
+  const email = $(`${prefix}-email`).value.trim();
+  const label = $(`${prefix}-label`).value.trim() || null;
+  const color = $(`${prefix}-color-picker`)?.value || null;
+  const cidMode = isAdd ? state.addCidMode : state.loginCidMode;
+  const typedCustomCid = cidMode === "custom" ? $(`${prefix}-outlook-client-id`).value.trim() : "";
+  const downloadDir = $(`${prefix}-download-dir`).value.trim() || null;
+  const remember = isAdd ? true : $("login-remember").checked;
+
+  submitBtn.disabled = true;
+  submitBtn.textContent = "Richiesta codice Microsoft...";
+
+  try {
+    const started = await api("/api/oauth/outlook/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email,
+        client_mode: cidMode,
+        client_id: typedCustomCid || null,
+        label,
+        color,
+        remember,
+        download_dir: downloadDir,
+      }),
+    });
+
+    if (cidMode === "custom" && typedCustomCid) {
+      state.settings.outlook_client_mode = "custom";
+      state.settings.has_custom_outlook_client_id = true;
+    } else {
+      state.settings.outlook_client_mode = cidMode;
+    }
+    syncOutlookClientIdInputs();
+
+    codeEl.textContent = started.user_code;
+    statusEl.textContent = "Apri Microsoft, incolla il codice e conferma l'accesso...";
+    oauthBox.classList.remove("hidden");
+    submitBtn.textContent = "In attesa di Microsoft...";
+
+    let intervalMs = Math.max(2500, (started.interval || 5) * 1000);
+    state.oauthFlow = {
+      context,
+      sessionId: started.session_id,
+      userCode: started.user_code,
+      verificationUri: started.verification_uri,
+      timer: null,
+    };
+
+    const pollOnce = async () => {
+      if (!state.oauthFlow || state.oauthFlow.sessionId !== started.session_id) return;
+      try {
+        const res = await api("/api/oauth/outlook/poll", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_id: started.session_id }),
+        });
+
+        if (!state.oauthFlow || state.oauthFlow.sessionId !== started.session_id) return;
+
+        if (res.status === "pending") {
+          if (res.slow_down) intervalMs = Math.min(intervalMs + 2000, 15000);
+          state.oauthFlow.timer = setTimeout(pollOnce, intervalMs);
+          return;
+        }
+
+        if (res.status === "connected") {
+          cancelOutlookOAuthFlow();
+          state.downloadDir = res.download_dir || state.downloadDir;
+          state.provider = "outlook";
+          if (isAdd) closeAddAccountModal();
+          enterMainApp(res.email, res.folders, res.accounts, res.signature);
+          showToast(`Account Outlook ${res.email} connesso!`, "success");
+          return;
+        }
+
+        cancelOutlookOAuthFlow();
+        errBox.textContent = res.detail || "Autorizzazione Microsoft non completata.";
+        errBox.classList.remove("hidden");
+      } catch (pollErr) {
+        cancelOutlookOAuthFlow();
+        errBox.textContent = pollErr.message;
+        errBox.classList.remove("hidden");
+      }
+    };
+
+    state.oauthFlow.timer = setTimeout(pollOnce, intervalMs);
+  } catch (err) {
+    cancelOutlookOAuthFlow();
+    errBox.textContent = err.message;
+    errBox.classList.remove("hidden");
+  }
+}
 
 function openAddAccountModal() {
   closeAccountMenu();
+  cancelOutlookOAuthFlow();
   $("add-acc-email").value = "";
   $("add-acc-label").value = "";
   $("add-acc-password").value = "";
+  if ($("add-acc-color-picker")) $("add-acc-color-picker").value = pickNextUnusedColor();
+  syncOutlookClientIdInputs();
   $("add-acc-download-dir").value = state.downloadDir || "";
   $("add-acc-error").classList.add("hidden");
+  setAddAccountProvider("gmail");
   $("account-modal").classList.remove("hidden");
   $("add-acc-email").focus();
 }
 
 function closeAddAccountModal() {
+  if (state.oauthFlow && state.oauthFlow.context === "add") {
+    cancelOutlookOAuthFlow();
+  }
   $("account-modal").classList.add("hidden");
 }
 
 async function handleAddAccountSubmit(e) {
   e.preventDefault();
+  if (state.addAccountProvider === "outlook") {
+    await startOutlookOAuthFlow("add");
+    return;
+  }
+
   const errBox = $("add-acc-error");
   errBox.classList.add("hidden");
   const btn = $("add-acc-submit");
@@ -808,13 +1608,16 @@ async function handleAddAccountSubmit(e) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         email: $("add-acc-email").value.trim(),
+        provider: "gmail",
         label: $("add-acc-label").value.trim() || null,
+        color: $("add-acc-color-picker")?.value || null,
         app_password: $("add-acc-password").value.trim(),
         remember: true,
         download_dir: $("add-acc-download-dir").value.trim() || null,
       }),
     });
     state.downloadDir = res.download_dir || state.downloadDir;
+    state.provider = res.provider || "gmail";
     closeAddAccountModal();
     enterMainApp(res.email, res.folders, res.accounts, res.signature);
     showToast(`Account ${res.email} aggiunto!`, "success");
@@ -829,11 +1632,17 @@ async function handleAddAccountSubmit(e) {
 
 async function handleLoginSubmit(e) {
   e.preventDefault();
+  if (state.loginProvider === "outlook") {
+    await startOutlookOAuthFlow("login");
+    return;
+  }
+
   const errorBox = $("login-error");
   errorBox.classList.add("hidden");
 
   const email = $("login-email").value.trim();
   const label = $("login-label").value.trim() || null;
+  const color = $("login-color-picker")?.value || null;
   const app_password = $("login-password").value.trim();
   const remember = $("login-remember").checked;
   const download_dir = $("login-download-dir").value.trim();
@@ -846,9 +1655,10 @@ async function handleLoginSubmit(e) {
     const res = await api("/api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email, label, app_password, remember, download_dir }),
+      body: JSON.stringify({ email, provider: "gmail", label, color, app_password, remember, download_dir }),
     });
     state.downloadDir = res.download_dir || download_dir;
+    state.provider = res.provider || "gmail";
     enterMainApp(res.email, res.folders, res.accounts, res.signature);
     showToast("Connesso!", "success");
   } catch (err) {
@@ -899,8 +1709,8 @@ async function handleLogout() {
 async function handleShutdownServer() {
   closeAccountMenu();
   const ok = await showConfirmDialog({
-    title: "Chiudi TriageMail",
-    message: "Vuoi chiudere completamente l'applicazione e disconnettere la sessione?",
+    title: "Chiudi completamente TriageMail",
+    message: "Vuoi chiudere del tutto l'applicazione (incluso il servizio in background e le notifiche nella System Tray)?",
     variant: "danger",
     icon: "power",
     confirmLabel: "Chiudi applicazione",
@@ -910,6 +1720,11 @@ async function handleShutdownServer() {
   stopRealtimeUpdates();
   try {
     await api("/api/shutdown", { method: "POST" });
+    if (isNativeDesktopHost()) {
+      try {
+        window.chrome.webview.postMessage("FORCE_EXIT");
+      } catch (_err) {}
+    }
     document.body.innerHTML = `
       <div style="height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;color:var(--text-muted);text-align:center;padding:24px;">
         <h2 style="color:var(--text)">Server TriageMail arrestato</h2>
@@ -953,7 +1768,9 @@ function startRealtimeUpdates(folder) {
   stopRealtimeUpdates();
   if (!state.email) return;
 
-  const url = `/api/events?folder=${encodeURIComponent(folder)}&interval=5`;
+  const pollSec = Math.max(5, Math.min(300, Number(state.settings.poll_interval_seconds) || 15));
+  const sseInterval = Math.min(pollSec, 15);
+  const url = `/api/events?folder=${encodeURIComponent(folder)}&interval=${sseInterval}`;
   const es = new EventSource(url);
   state.eventSource = es;
 
@@ -971,12 +1788,17 @@ function startRealtimeUpdates(folder) {
         if (state.currentFolder === folder) {
           loadMessages({ silent: true });
         }
-        if (data.new_emails) {
+        if (data.notification) {
+          handleIncomingMailNotification(data.notification);
+        } else if (data.new_emails) {
           const msgText =
             data.delta > 1 ? `${data.delta} nuove email ricevute!` : "Nuova email ricevuta!";
+          playNotificationChime();
           showToast(msgText, "success");
           fireDesktopNotification("TriageMail", msgText);
         }
+      } else if (data.type === "background_notification" && data.notification) {
+        handleIncomingMailNotification(data.notification);
       } else if (data.type === "disconnected") {
         stopRealtimeUpdates();
       }
@@ -1584,11 +2406,19 @@ function updateThreadToggleButton() {
     : "Vista singole email — clicca per compattare per conversazione";
 }
 
-function toggleThreadGrouping() {
+async function toggleThreadGrouping() {
   state.groupByThread = !state.groupByThread;
+  state.settings.group_by_thread = state.groupByThread;
   localStorage.setItem("triagemail_group_threads", String(state.groupByThread));
   updateThreadToggleButton();
   loadMessages();
+  try {
+    await api("/api/settings", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ group_by_thread: state.groupByThread }),
+    });
+  } catch (_err) {}
 }
 
 function groupMessagesIntoThreads(messages) {
@@ -1864,18 +2694,54 @@ function renderMessageList() {
 /* ==================== READER & THREAD CONVERSATION ==================== */
 
 function showReaderEmpty() {
+  if (state.autoReadTimer) {
+    clearTimeout(state.autoReadTimer);
+    state.autoReadTimer = null;
+  }
   $("reader-empty").classList.remove("hidden");
   $("reader-loading").classList.add("hidden");
   $("reader-content").classList.add("hidden");
 }
 
+function captureAdjacentMessageCandidates(currentUid, currentFolder) {
+  const idx = state.messages.findIndex((m) => m.uid === currentUid && m.folder === currentFolder);
+  if (idx < 0) return { next: null, prev: null };
+  return {
+    next: state.messages[idx + 1] || null,
+    prev: state.messages[idx - 1] || null,
+  };
+}
+
+function navigateAfterMessageRemoval(neighbors) {
+  const action = state.settings.after_delete_action || "empty";
+  const candidate =
+    action === "next"
+      ? neighbors?.next || neighbors?.prev
+      : action === "prev"
+        ? neighbors?.prev || neighbors?.next
+        : null;
+  if (candidate) {
+    openMessage(candidate.uid, candidate.folder, candidate.thread_id);
+  } else {
+    state.selectedKey = null;
+    state.currentMessage = null;
+    showReaderEmpty();
+  }
+}
+
 async function openMessage(uid, folder = null, threadId = "", forceAllowImages = false) {
   const targetFolder = folder || state.currentFolder;
   const key = msgKey(targetFolder, uid);
+  if (state.autoReadTimer) {
+    clearTimeout(state.autoReadTimer);
+    state.autoReadTimer = null;
+  }
   if (forceAllowImages) {
     state.allowImagesForKey.add(key);
   }
-  const allowImages = state.allowImagesForKey.has(key);
+  const allowImages = !state.settings.block_external_images || state.allowImagesForKey.has(key);
+  const autoReadMode = state.settings.auto_mark_read || "immediately";
+  const markReadImmediately = autoReadMode === "immediately";
 
   if (state.openAbort) {
     state.openAbort.abort();
@@ -1894,7 +2760,7 @@ async function openMessage(uid, folder = null, threadId = "", forceAllowImages =
   try {
     const params = new URLSearchParams({
       folder: targetFolder,
-      mark_read: "true",
+      mark_read: markReadImmediately ? "true" : "false",
       allow_images: allowImages ? "true" : "false",
     });
     const msg = await api(`/api/messages/${encodeURIComponent(uid)}?${params.toString()}`, {
@@ -1903,22 +2769,44 @@ async function openMessage(uid, folder = null, threadId = "", forceAllowImages =
     if (reqId !== state.openReqSeq) return;
     state.currentMessage = msg;
 
-    // Aggiorna stato letto nella lista locale
-    let markedUnreadToRead = false;
-    for (const m of state.messages) {
-      if (m.uid === uid && m.folder === targetFolder && !m.is_read) {
-        m.is_read = true;
-        markedUnreadToRead = true;
-      }
-      if (m.thread_messages) {
-        for (const tm of m.thread_messages) {
-          if (tm.uid === uid && tm.folder === targetFolder) tm.is_read = true;
+    // Aggiorna stato letto nella lista locale se marcato subito
+    if (markReadImmediately) {
+      let markedUnreadToRead = false;
+      for (const m of state.messages) {
+        if (m.uid === uid && m.folder === targetFolder && !m.is_read) {
+          m.is_read = true;
+          markedUnreadToRead = true;
+        }
+        if (m.thread_messages) {
+          for (const tm of m.thread_messages) {
+            if (tm.uid === uid && tm.folder === targetFolder) tm.is_read = true;
+          }
         }
       }
-    }
-    if (markedUnreadToRead) {
-      renderMessageList();
-      refreshFolderCounts();
+      if (markedUnreadToRead) {
+        renderMessageList();
+        refreshFolderCounts();
+      }
+    } else if (autoReadMode === "after_2s" && !msg.is_read) {
+      state.autoReadTimer = setTimeout(async () => {
+        if (state.selectedKey !== key || !state.currentMessage || state.currentMessage.is_read) return;
+        try {
+          await api(`/api/messages/${encodeURIComponent(uid)}/flags`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ folder: targetFolder, is_read: true }),
+          });
+          if (state.currentMessage && state.currentMessage.uid === uid) {
+            state.currentMessage.is_read = true;
+            $("toggle-read-label").textContent = "Non letta";
+          }
+          for (const item of state.messages) {
+            if (item.uid === uid && item.folder === targetFolder) item.is_read = true;
+          }
+          renderMessageList();
+          refreshFolderCounts();
+        } catch (_err) {}
+      }, 2000);
     }
 
     renderMessageReader(msg);
@@ -2113,10 +3001,16 @@ function renderMessageReader(msg) {
   // Corpo email (già sanitizzato server-side in backend/mail_service.py)
   const iframe = $("email-iframe");
   const textBody = $("email-text-body");
+  const fontPx =
+    state.settings.reader_font_size === "small"
+      ? 13
+      : state.settings.reader_font_size === "large"
+        ? 16
+        : 14;
   if (msg.body_html && msg.body_html.trim()) {
     textBody.classList.add("hidden");
     iframe.classList.remove("hidden");
-    const htmlDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="script-src 'none'; object-src 'none';"><base target="_blank"><style>body{font-family:"Segoe UI",Arial,sans-serif;font-size:14px;line-height:1.55;color:#1f2937;margin:20px;word-wrap:break-word;}img{max-width:100%;height:auto;}a{color:#2563eb;}blockquote{border-left:3px solid #cbd5e1;margin:8px 0;padding-left:12px;color:#475569;}</style></head><body>${msg.body_html}</body></html>`;
+    const htmlDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="script-src 'none'; object-src 'none';"><base target="_blank"><style>body{font-family:"Segoe UI",Arial,sans-serif;font-size:${fontPx}px;line-height:1.55;color:#1f2937;margin:20px;word-wrap:break-word;}img{max-width:100%;height:auto;}a{color:#2563eb;}blockquote{border-left:3px solid #cbd5e1;margin:8px 0;padding-left:12px;color:#475569;}</style></head><body>${msg.body_html}</body></html>`;
     iframe.srcdoc = htmlDoc;
   } else {
     iframe.classList.add("hidden");
@@ -2211,6 +3105,7 @@ async function toggleReadCurrent() {
 async function archiveCurrentMessage() {
   const msg = state.currentMessage;
   if (!msg) return;
+  const neighbors = captureAdjacentMessageCandidates(msg.uid, msg.folder);
   try {
     await api("/api/messages/bulk", {
       method: "POST",
@@ -2221,10 +3116,8 @@ async function archiveCurrentMessage() {
         action: "archive",
       }),
     });
-    showReaderEmpty();
-    state.selectedKey = null;
-    state.currentMessage = null;
     await loadMessages();
+    navigateAfterMessageRemoval(neighbors);
     refreshFolderCounts();
     showToast("Email archiviata", "success");
   } catch (err) {
@@ -2235,6 +3128,7 @@ async function archiveCurrentMessage() {
 async function moveCurrentMessage(targetFolder) {
   const msg = state.currentMessage;
   if (!msg || !targetFolder) return;
+  const neighbors = captureAdjacentMessageCandidates(msg.uid, msg.folder);
   try {
     await api("/api/messages/bulk", {
       method: "POST",
@@ -2246,10 +3140,8 @@ async function moveCurrentMessage(targetFolder) {
         target_folder: targetFolder,
       }),
     });
-    showReaderEmpty();
-    state.selectedKey = null;
-    state.currentMessage = null;
     await loadMessages();
+    navigateAfterMessageRemoval(neighbors);
     refreshFolderCounts();
     showToast("Email spostata", "success");
   } catch (err) {
@@ -2264,18 +3156,21 @@ async function deleteCurrentMessage() {
   const isTrashFolder = state.folders.some(
     (f) => f.name === msg.folder && f.special === "\\Trash"
   );
-  const ok = await showConfirmDialog({
-    title: isTrashFolder ? "Elimina definitivamente" : "Sposta nel Cestino",
-    message: isTrashFolder
-      ? "Questa email verrà eliminata definitivamente e non potrà più essere recuperata."
-      : `Vuoi spostare "${(msg.subject || "questa email").slice(0, 80)}" nel Cestino?`,
-    variant: "danger",
-    icon: "trash",
-    confirmLabel: isTrashFolder ? "Elimina definitivamente" : "Sposta nel Cestino",
-    cancelLabel: "Annulla",
-  });
-  if (!ok) return;
+  if (isTrashFolder || state.settings.confirm_before_trash) {
+    const ok = await showConfirmDialog({
+      title: isTrashFolder ? "Elimina definitivamente" : "Sposta nel Cestino",
+      message: isTrashFolder
+        ? "Questa email verrà eliminata definitivamente e non potrà più essere recuperata."
+        : `Vuoi spostare "${(msg.subject || "questa email").slice(0, 80)}" nel Cestino?`,
+      variant: "danger",
+      icon: "trash",
+      confirmLabel: isTrashFolder ? "Elimina definitivamente" : "Sposta nel Cestino",
+      cancelLabel: "Annulla",
+    });
+    if (!ok) return;
+  }
 
+  const neighbors = captureAdjacentMessageCandidates(msg.uid, msg.folder);
   try {
     const params = new URLSearchParams({
       folder: msg.folder,
@@ -2284,10 +3179,8 @@ async function deleteCurrentMessage() {
     const res = await api(`/api/messages/${encodeURIComponent(msg.uid)}?${params.toString()}`, {
       method: "DELETE",
     });
-    state.selectedKey = null;
-    state.currentMessage = null;
-    showReaderEmpty();
     await loadMessages();
+    navigateAfterMessageRemoval(neighbors);
     refreshFolderCounts();
     showToast(
       res.permanent ? "Email eliminata definitivamente" : "Email spostata nel Cestino",
@@ -2385,6 +3278,17 @@ function openComposeModal(mode = "new") {
 
   const editor = $("compose-editor");
   const sigHtml = buildSignatureHtml();
+
+  const fromBadge = $("compose-from-badge");
+  if (fromBadge && state.email) {
+    const activeAcc = state.accounts.find((a) => a.email.toLowerCase() === state.email.toLowerCase());
+    const accColor = safeColor(activeAcc?.color, state.email);
+    const accLbl = activeAcc?.label || state.email.split("@")[0];
+    fromBadge.innerHTML = `<span class="compose-from-dot" style="background:${accColor}"></span><span>Da: ${escapeHtml(accLbl)} &lt;${escapeHtml(state.email)}&gt;</span>`;
+    fromBadge.classList.remove("hidden");
+  } else if (fromBadge) {
+    fromBadge.classList.add("hidden");
+  }
 
   state.composeContext = {
     mode,
@@ -3510,6 +4414,29 @@ function isTypingInField(target) {
 
 document.addEventListener("DOMContentLoaded", () => {
   $("login-form").addEventListener("submit", handleLoginSubmit);
+  document.querySelectorAll("[data-login-provider]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      cancelOutlookOAuthFlow();
+      setLoginProvider(btn.dataset.loginProvider);
+    });
+  });
+  document.querySelectorAll("[data-add-provider]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (state.oauthFlow && state.oauthFlow.context === "add") cancelOutlookOAuthFlow();
+      setAddAccountProvider(btn.dataset.addProvider);
+    });
+  });
+  $("login-email").addEventListener("input", (e) => {
+    const detected = detectProviderFromEmail(e.target.value);
+    if (detected && detected !== state.loginProvider) setLoginProvider(detected);
+  });
+  $("add-acc-email").addEventListener("input", (e) => {
+    const detected = detectProviderFromEmail(e.target.value);
+    if (detected && detected !== state.addAccountProvider) setAddAccountProvider(detected);
+  });
+  $("login-oauth-open").addEventListener("click", () => openOutlookVerificationPage("login"));
+  $("login-oauth-cancel").addEventListener("click", cancelOutlookOAuthFlow);
+  $("add-acc-oauth-open").addEventListener("click", () => openOutlookVerificationPage("add"));
   $("toggle-password").addEventListener("click", () => {
     const inp = $("login-password");
     inp.type = inp.type === "password" ? "text" : "password";
@@ -3535,10 +4462,54 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  $("btn-account-settings").addEventListener("click", openSettingsModal);
+  document.querySelectorAll("[data-login-cid-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => setCidModeUI("login", btn.dataset.loginCidMode));
+  });
+  document.querySelectorAll("[data-add-cid-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => setCidModeUI("add", btn.dataset.addCidMode));
+  });
+
+  $("btn-login-settings")?.addEventListener("click", () => openSettingsModal("general"));
+  $("btn-general-settings")?.addEventListener("click", () => openSettingsModal("general"));
+  $("btn-menu-general-settings")?.addEventListener("click", () => openSettingsModal("general"));
+  $("btn-account-settings").addEventListener("click", () => openSettingsModal("accounts"));
   $("settings-modal-close").addEventListener("click", closeSettingsModal);
   $("settings-cancel").addEventListener("click", closeSettingsModal);
   $("settings-form").addEventListener("submit", handleSettingsSubmit);
+
+  document.querySelectorAll("[data-settings-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => switchSettingsTab(btn.dataset.settingsTab));
+  });
+  $("settings-custom-color")?.addEventListener("input", (e) => {
+    selectAccountEditorColor(e.target.value);
+  });
+  $("settings-label")?.addEventListener("input", (e) => {
+    const selEmail = state.settingsEditor.selectedEmail;
+    const draft = selEmail ? state.settingsEditor.draftsByEmail.get(selEmail.toLowerCase()) : null;
+    if (draft) {
+      draft.label = e.target.value.trim() || draft.email.split("@")[0];
+      $("settings-acc-avatar-preview").textContent = (draft.label || "?")[0].toUpperCase();
+      renderSettingsAccountPills();
+    }
+  });
+  $("btn-settings-add-account")?.addEventListener("click", () => {
+    closeSettingsModal();
+    if (state.email) {
+      openAddAccountModal();
+    } else {
+      $("login-email")?.focus();
+    }
+  });
+  $("cfg-cid-mode-default")?.addEventListener("change", syncMicrosoftSettingsRadioCards);
+  $("cfg-cid-mode-custom")?.addEventListener("change", syncMicrosoftSettingsRadioCards);
+  document.querySelectorAll(".secret-no-copy").forEach((inp) => {
+    for (const evtName of ["copy", "cut", "dragstart"]) {
+      inp.addEventListener(evtName, (ev) => ev.preventDefault());
+    }
+  });
+  $("btn-test-notification")?.addEventListener("click", handleSendTestNotification);
+  $("btn-clear-msg-cache")?.addEventListener("click", () => handleClearLocalCache("messages"));
+  $("btn-clear-contacts-cache")?.addEventListener("click", () => handleClearLocalCache("contacts"));
 
   $("btn-add-account").addEventListener("click", openAddAccountModal);
   $("account-modal-close").addEventListener("click", closeAddAccountModal);
@@ -3865,6 +4836,10 @@ document.addEventListener("DOMContentLoaded", () => {
       case "?":
         e.preventDefault();
         $("shortcuts-modal").classList.remove("hidden");
+        break;
+      case ",":
+        e.preventDefault();
+        openSettingsModal("general");
         break;
       case "/":
         e.preventDefault();
